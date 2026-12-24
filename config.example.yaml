@@ -8,6 +8,15 @@ server:
 # 使用 python3 serve-qwen4.py --create-key ci 生成并添加密钥。
 api-key: []
 
+web_search:
+  enabled: true
+  # auto 先用无需密钥的 DDGS；配置 Tavily 密钥后可在允许联网时回退。
+  provider: auto
+  tavily_api_key: ""
+  max_results: 4
+  max_calls: 2
+  timeout_seconds: 8
+
 device:
   # nvidia-smi 中的编号，也可填物理 GPU UUID。
   gpu: 1
@@ -19,6 +28,10 @@ model:
   preload: true
 
 responses:
+  # 同一个模型、后端和上下文配置可共享引擎，并发使用独立会话。
+  max_concurrent: 2
+  # 从服务检测到 SSE 断线起计时，0 表示立即取消。
+  disconnect_grace_seconds: 3
   # 相对路径以本配置文件所在目录为基准。
   db_path: ./data/responses.sqlite3
   # 达到任一上限就淘汰最旧的记录。容量按已保存的历史内容计算。

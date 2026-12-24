@@ -20,6 +20,8 @@ systemctl restart qwen4-api.service
 
 系统 Python 需要 PyYAML。Debian 上可用 `apt install python3-yaml` 安装。服务的 PATH 包含 uv 默认工具目录及 `/root/qwen4-offline/venv/bin`。如果 LiteRT-LM 安装在其他目录，请在 `config.yaml` 的 `server.litert_lm` 中填写可执行文件的绝对路径。
 
+使用网页搜索时，在 LiteRT-LM 环境安装搜索依赖。命令见下方[网页搜索](#网页搜索)。
+
 如果现有的 SQLite 数据库放在其他目录，将 `responses.db_path` 指向原数据库的绝对路径即可继续使用已有的 `previous_response_id`。默认数据库在 `/root/qwen4/data/responses.sqlite3`。
 
 ## 管理和查看日志
@@ -36,7 +38,11 @@ systemctl start qwen4-api.service
 
 `server.verbose: false`（默认）会隐藏 LiteRT 和 TensorRT 的底层 INFO 消息，保留启动、HTTP 请求、警告和错误日志。排查底层问题时可改为 `true` 后重启服务。
 
-当前服务逐个处理 HTTP 请求。多个客户端同时连接时，后续请求会等待前一个请求处理完毕；流式推理期间，模型列表请求也可能等待。
+同一个模型、后端和上下文配置的 `/v1/responses` 请求默认可以同时运行两个 LiteRT 会话。后续请求排队。切换模型、后端或上下文配置，以及调用 Chat Completions 或 Embeddings 时，会等当前会话清理后再执行。每个会话有独立的推理状态，GPU 调度由 LiteRT 决定。长上下文和图片会增加显存占用，如果单卡显存不足，可以把 `responses.max_concurrent` 调为 `1`。
+
+流式 `/v1/responses` 通过校验后先发送 `response.created`。排队、加载模型、等待 LiteRT 或搜索时，如果连续 5 秒没有输出，服务会发送一个 SSE `ping` 事件。Codex 沿用原有配置。响应带有 `X-Accel-Buffering: no`，支持该响应头的反向代理会关闭缓冲。请求校验失败仍返回 HTTP 错误，流开启后发生的推理错误通过 `response.failed` 返回。
+
+写入心跳或响应时检测到连接断开，正在运行的推理默认保留 3 秒。到期后如果仍在运行，服务会取消该请求的 LiteRT 会话，清理完成后释放并发名额。仍在排队的请求会直接退出队列。新连接会发起独立推理。可用 `responses.disconnect_grace_seconds` 调整等待时间，设为 `0` 会立即取消。
 
 ## 预加载、思考级别和 token 统计
 
@@ -61,9 +67,9 @@ systemctl start qwen4-api.service
 
 流式终止事件的 `performance.stream_tail_ms` 还显示最后一段文本到 LiteRT 流结束的间隔（`last_delta_to_stream_end`）、这段时间里等待 LiteRT 流迭代的耗时（`runtime_wait_after_last_delta`），以及流结束后准备终止事件的耗时（`stream_end_to_terminal_ready`，含 SQLite 写入）。这些是服务端时间，终止事件在网络和客户端上的传输耗时需要在客户端测量。
 
-Responses 在 LiteRT 流结束时立即发送文本完成事件。每次请求只读一次 LiteRT 的 benchmark 快照，`performance.phases_ms.benchmark_read_ms` 记录这次读取的耗时。token 数和速度来自该快照；Responses 每次新建会话并重放历史，所以服务不额外查询会话的实时缓存计数。
+Responses 在 LiteRT 流结束时发送文本完成事件。每次生成读取一次 LiteRT benchmark 快照，`performance.phases_ms.benchmark_read_ms` 记录读取耗时。网页搜索可能触发多次生成，此时 token 数按各次生成累加，速度取最后一次生成，首 token 耗时取第一次生成。`generation_ms` 包含搜索等待，`web_search_ms` 单列这部分耗时。
 
-Responses 流式请求在刷新 `data: [DONE]` 后立即结束 HTTP 响应体。每条 Responses 请求使用独立会话，结束时跳过为复用当前会话而进行的思考通道 KV 缓存回填。通过 `previous_response_id` 续聊时，会在新会话里重放已保存的可见消息。LiteRT 仍会正常清理会话；清理超过 100 ms 时，日志会记录 `Conversation cleanup`。当前服务逐个处理请求，剩余清理时后续请求仍在排队。
+Responses 流式请求在刷新 `data: [DONE]` 后停止心跳并立即结束 HTTP 响应体。每条 Responses 请求使用独立会话，结束时跳过为复用当前会话而进行的思考通道 KV 缓存回填。通过 `previous_response_id` 续聊时，会在新会话里重放已保存的可见消息。LiteRT 清理会话期间，后续流式请求可以收到心跳，等待时间计入 `performance.phases_ms.inference_queue_ms`。清理超过 100 ms 时，日志会记录 `Conversation cleanup`。
 
 ## Responses 函数调用
 
@@ -104,7 +110,35 @@ Responses 流式请求在刷新 `data: [DONE]` 后立即结束 HTTP 响应体。
 
 也可以在 `input` 里重传完整的消息、`function_call` 项和对应的 `function_call_output` 项。要让模型在下一轮还能发起新调用，可再次传入 `tools`。支持 `tool_choice` 的 `auto`、`none`、`required` 和 `{"type":"function","name":"get_order_status"}`。并行结果按调用顺序还原；`parallel_tool_calls: false` 时每个响应最多返回一个调用。
 
-`stream: true` 时会发送 `response.function_call_arguments.delta`、`response.function_call_arguments.done` 和对应的输出项事件。当前服务支持客户端执行的自定义函数。OpenAI 托管的 `web_search`、`file_search` 等工具需要另行接入。
+`stream: true` 时会发送 `response.function_call_arguments.delta`、`response.function_call_arguments.done` 和对应的输出项事件。Codex 的 `namespace` 工具会转换为模型可调用的函数，返回时保留原来的命名空间与名称。`custom` 文本工具也经过服务端转换，客户端仍收到 `custom_tool_call`，并用 `custom_tool_call_output` 回传结果。带语法约束的自定义工具由客户端校验原始输入。服务端识别 `web_search` 和 `web_search_preview`，同时跳过尚未实现的托管工具，例如 `file_search` 和 `tool_search`。
+
+### 网页搜索
+
+搜索在服务器执行。Codex 发来 `web_search` 后，服务把搜索摘要交回同一轮模型对话，并返回 `web_search_call` 输出项和对应的 SSE 事件。来源 URL 位于 `action.sources`，模型会收到引用来源的提示。实际搜索耗时见 `performance.phases_ms.web_search_ms`。
+
+在部署目录把搜索依赖装到 LiteRT-LM 使用的 Python，再重启服务。
+
+```bash
+cd /root/qwen4
+uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-search.txt
+sudo systemctl restart qwen4-api
+```
+
+使用离线虚拟环境时，把 `--python` 的值换为 `/root/qwen4-offline/venv/bin/python`。搜索服务需要出站网络。
+
+原有 `config.yaml` 可以直接使用以下默认值，也可以加入这段配置。
+
+```yaml
+web_search:
+  enabled: true
+  provider: auto
+  tavily_api_key: ""
+  max_results: 4
+  max_calls: 2
+  timeout_seconds: 8
+```
+
+`auto` 优先使用无需 Key 的 DDGS。当它失败或没有匹配结果时，如果服务端设有 `tavily_api_key` 或 `TAVILY_API_KEY`，才尝试 Tavily。也可以指定 `ddgs` 或 `tavily`。客户端传入 `external_web_access: false` 时，服务仅使用 DDGS 查询公开搜索索引。查询包含模型生成的搜索词，会发送给所选服务。Codex 一侧沿用原有配置。
 
 ## 启用 API Key
 
@@ -157,7 +191,7 @@ export QWEN4_API_KEY
 
 ### Codex CLI
 
-安装 Codex CLI，可用 `npm install -g @openai/codex`。将以下内容写入 `~/.codex/qwen4.config.toml`，用单独的 profile 保留其他会话的默认模型。配置在 Codex CLI `0.180.0` 上验证过。 [Codex 高级配置](https://developers.openai.com/codex/config-advanced) · [CLI 参数](https://developers.openai.com/codex/cli/reference)
+安装 Codex CLI，可用 `npm install -g @openai/codex`。将以下内容写入 `~/.codex/qwen4.config.toml`，用单独的 profile 保留其他会话的默认模型。已用 Codex CLI `0.180.0` 的默认工具配置验证连接和命名空间工具结果回传。 [Codex 高级配置](https://developers.openai.com/codex/config-advanced) · [CLI 参数](https://developers.openai.com/codex/cli/reference)
 
 ```toml
 model = "qwen4-q2"
@@ -165,7 +199,6 @@ model_provider = "litert"
 model_context_window = 131072
 model_reasoning_effort = "low"
 model_reasoning_summary = "none"
-web_search = "disabled"
 
 [model_providers.litert]
 name = "Qwen4 LiteRT-LM"
@@ -174,16 +207,6 @@ env_key = "QWEN4_API_KEY"
 wire_api = "responses"
 supports_websockets = false
 stream_idle_timeout_ms = 180000
-
-[tools.experimental_request_user_input]
-enabled = false
-
-[agents]
-enabled = false
-
-[features]
-goals = false
-send_message_to_user_async = false
 ```
 
 ```bash
@@ -191,7 +214,7 @@ codex --profile qwen4
 codex exec --profile qwen4 --sandbox read-only '只回复 OK。'
 ```
 
-该 profile 保留 Codex 的普通函数工具。若现有 MCP 配置或扩展引入了 `namespace`、`custom` 等工具，而服务返回 `Only custom tools of type function are available`，请在此 profile 中禁用对应的 MCP 服务或扩展。 [Codex 配置参考](https://developers.openai.com/codex/config-reference)
+已经接入的 Codex 客户端可以沿用现有配置。收到 `Only custom tools of type function are available` 时，更新服务端的 `qwen4-responses.py` 并重启服务。
 
 ### Pi Coding Agent
 

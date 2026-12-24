@@ -2,6 +2,7 @@
 """Start the LiteRT-LM OpenAI server on a selected NVIDIA GPU."""
 
 import argparse
+from dataclasses import asdict
 from datetime import datetime
 import fcntl
 from ipaddress import IPv4Address
@@ -17,6 +18,8 @@ import subprocess
 import sys
 import tempfile
 from textwrap import indent
+
+from qwen4_web_search import WebSearchSettings
 
 
 ACCESS_LOG = re.compile(
@@ -40,12 +43,15 @@ DEFAULTS = {
     "max_entries": 4096,
     "max_mib": 256,
     "max_entry_mib": 2,
+    "max_concurrent": 2,
+    "disconnect_grace_seconds": 3,
 }
 CONFIG_GROUPS = {
     "server": {"host", "port", "litert_lm", "verbose"},
     "device": {"gpu"},
     "model": {"id", "max_tokens", "preload"},
-    "responses": {"db_path", "max_entries", "max_mib", "max_entry_mib"},
+    "responses": {"db_path", "max_entries", "max_mib", "max_entry_mib",
+                  "max_concurrent", "disconnect_grace_seconds"},
 }
 DEFAULT_CONFIG = Path(__file__).resolve().with_name("config.yaml")
 KEY_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
@@ -285,6 +291,7 @@ def parse_args():
         raise SystemExit(0)
     settings = DEFAULTS.copy()
     api_keys = {}
+    web_search = WebSearchSettings()
     config_path = args.config or (DEFAULT_CONFIG if DEFAULT_CONFIG.is_file() else None)
     if config_path:
         try:
@@ -295,6 +302,12 @@ def parse_args():
             if key == "api-key":
                 try:
                     api_keys = parse_api_keys(value)
+                except ValueError as error:
+                    parser.error(str(error))
+                continue
+            if key == "web_search":
+                try:
+                    web_search = WebSearchSettings.from_config(value)
                 except ValueError as error:
                     parser.error(str(error))
                 continue
@@ -315,12 +328,15 @@ def parse_args():
                      if key in DEFAULTS and value is not None})
     args = argparse.Namespace(**settings)
     args.api_keys = api_keys
+    args.web_search = web_search
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
     if args.max_tokens < 1:
         parser.error("--max-tokens must be positive")
     if args.max_entries < 1 or not 1 <= args.max_entry_mib <= args.max_mib:
         parser.error("responses.max_entries must be positive and 1 <= max_entry_mib <= max_mib")
+    if args.max_concurrent < 1 or args.disconnect_grace_seconds < 0:
+        parser.error("responses.max_concurrent must be positive and disconnect_grace_seconds must be non-negative")
     if not args.db_path.strip():
         parser.error("responses.db_path must be a non-empty path")
     config_dir = (config_path or DEFAULT_CONFIG).expanduser().absolute().parent
@@ -400,18 +416,26 @@ def main():
     log("INFO", f"模型 {args.model} · TensorRT-RTX (npu) · 上下文 {args.max_tokens:,}")
     log("INFO", f"SQLite 历史 {args.db_path} · {args.max_entries:,} 条 / {args.max_mib} MiB"
                 f" · 单条 {args.max_entry_mib} MiB")
+    log("INFO", f"Responses 并发 {args.max_concurrent} · 断线保留 {args.disconnect_grace_seconds} 秒")
     log_api_addresses(args.host, args.port)
+    log("INFO", f"网页搜索 · {args.web_search.provider if args.web_search.enabled else '已禁用'}")
     if args.api_keys:
         log("INFO", "API 鉴权 · Authorization: Bearer")
     elif args.host not in {"127.0.0.1", "localhost", "::1"}:
         log("WARN", "接口没有 API Key 校验，请仅开放给可信网络。")
 
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=uuid, PYTHONUNBUFFERED="1", QWEN4_API_KEYS_JSON="")
+    env["QWEN4_MAX_CONCURRENT"] = str(args.max_concurrent)
+    env["QWEN4_DISCONNECT_GRACE_SECONDS"] = str(args.disconnect_grace_seconds)
     config = {"default": {"backend": "npu", "max_num_tokens": args.max_tokens,
                           "thinking": True, "thinking_budget": 1024}}
     with tempfile.TemporaryDirectory(prefix="qwen4-serve-") as directory:
         config_path = Path(directory) / "config.json"
         config_path.write_text(json.dumps(config), encoding="utf-8")
+        web_search_path = Path(directory) / "web-search.json"
+        web_search_path.touch(mode=0o600)
+        web_search_path.write_text(json.dumps(asdict(args.web_search)), encoding="utf-8")
+        env["QWEN4_WEB_SEARCH_CONFIG"] = str(web_search_path)
         if args.api_keys:
             keys_path = Path(directory) / "api-keys.json"
             keys_path.touch(mode=0o600)

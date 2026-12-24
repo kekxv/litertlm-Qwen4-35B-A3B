@@ -1,0 +1,2 @@
+ddgs>=9,<10
+tavily-python>=0.8,<1
