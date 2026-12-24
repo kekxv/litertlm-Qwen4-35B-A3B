@@ -1,5 +1,7 @@
 # Qwen4 API 的 systemd 部署
 
+[English documentation](README.en.md)
+
 服务使用 `/root/qwen4` 下的脚本和 `config.yaml`，沿用 root 已导入的 `qwen4-q2`。安装前先退出正在前台运行的 Qwen4 API 或交互进程，释放端口和显存。
 
 从 Git 仓库部署时，将 `config.example.yaml` 复制为 `config.yaml`，再填写本机配置。含有 API Key 的本地配置由 Git 忽略。ZIP 部署包已将模板命名为 `config.yaml`。
@@ -12,17 +14,21 @@
 mkdir -p /root/qwen4
 unzip -o qwen4-systemd-code.zip -d /root/qwen4 -x config.yaml
 unzip -n qwen4-systemd-code.zip config.yaml -d /root/qwen4
+cd /root/qwen4
+uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-api.txt
 install -m 0644 /root/qwen4/qwen4-api.service /etc/systemd/system/qwen4-api.service
 systemctl daemon-reload
 systemctl enable qwen4-api.service
 systemctl restart qwen4-api.service
 ```
 
-系统 Python 需要 PyYAML。Debian 上可用 `apt install python3-yaml` 安装。服务的 PATH 包含 uv 默认工具目录及 `/root/qwen4-offline/venv/bin`。如果 LiteRT-LM 安装在其他目录，请在 `config.yaml` 的 `server.litert_lm` 中填写可执行文件的绝对路径。
+系统 Python 需要 PyYAML。Debian 上可用 `apt install python3-yaml` 安装。`requirements-api.txt` 提供工具参数校验依赖，安装到 LiteRT-LM 使用的 Python。使用离线虚拟环境时，将上述 `--python` 的值替换为 `/root/qwen4-offline/venv/bin/python`。如果 LiteRT-LM 安装在其他目录，请在 `config.yaml` 的 `server.litert_lm` 中填写可执行文件的绝对路径。
 
 使用网页搜索时，在 LiteRT-LM 环境安装搜索依赖。命令见下方[网页搜索](#网页搜索)。
 
 如果现有的 SQLite 数据库放在其他目录，将 `responses.db_path` 指向原数据库的绝对路径即可继续使用已有的 `previous_response_id`。默认数据库在 `/root/qwen4/data/responses.sqlite3`。
+
+`/v1/responses` 默认保存历史。保留上限为 4096 条和 256 MiB 的历史内容，达到任一上限时会淘汰旧记录。`responses.max_entry_mib` 默认是 2 MiB，同时限制单次请求体和单条保存记录。只有已保存且仍保留的响应可以通过 `previous_response_id` 续接。`store: false` 可关闭单次请求的持久化。
 
 ## 管理和查看日志
 
@@ -46,7 +52,7 @@ systemctl start qwen4-api.service
 
 ## 预加载、思考级别和 token 统计
 
-`model.preload: true`（默认）会在服务启动时加载同一个推理引擎，再生成一个文本 token 预热。等日志出现 `Model qwen4-q2 ready` 后即可发请求。首次图片请求仍可能有视觉编码路径的初始化开销。设置 `model.preload: false` 可恢复按需加载。
+`model.preload: true`（默认）会在服务启动时加载同一个推理引擎，再生成一个文本 token 预热。等日志出现 `Starting OpenAI-compatible API server` 后即可发请求。首次图片请求仍可能有视觉编码路径的初始化开销。设置 `model.preload: false` 可恢复按需加载。
 
 `POST /v1/responses` 接受 `reasoning.effort`，也兼容顶层 `reasoning_effort`。省略时默认 `medium`。`/v1/chat/completions` 在省略思考参数时也使用相同的默认预算。Responses 的预算如下：
 
@@ -61,6 +67,8 @@ systemctl start qwen4-api.service
 
 示例请求体：`{"model":"qwen4-q2","input":"解释一下什么是 KV cache。","reasoning":{"effort":"low"},"max_output_tokens":1024}`。思考和最终回答共用 `max_output_tokens`，请为回答留出足够的预算。
 
+排查 OCR 耗时，先确认日志里的思考级别。使用 `"reasoning":{"effort":"none"}` 关闭思考，再用同一张图和提示词复测。输出 token 数来自 LiteRT 的解码统计，思考预算是上限。若首块很快到达而 `decode estimated` 和 `LLM.plain_step_time` 较长，优先检查生成 token 数。若主要耗时在首块之前，则对比视觉后端、图像准备和 LiteRT 内部的视觉编码。
+
 响应中的 `usage` 包含输入、输出和总 token 数。`performance` 包含 LiteRT 报告的 prefill、decode 的 token/s 和首 token 耗时（毫秒），以及服务处理耗时。LiteRT 未报告的指标为 `null`。流式请求在最后的 `response.completed` 或 `response.incomplete` 事件中返回统计。请求完成后，服务日志也会打印输入、输出 token 数和两阶段速度。
 
 `performance.phases_ms` 记录读入 JSON、准备输入、获取引擎、创建会话、生成和写 SQLite 的服务端耗时。`generation_ms` 覆盖完整的 LiteRT 生成调用，包含在调用内部执行的图片处理；流式请求还包含发送已生成文本片段的时间。响应中的 `engine_reused` 表示本次是否复用了现有引擎，`first_text_ms` 表示从服务开始处理请求到首段流式文本就绪的时间。非流式请求的 `first_text_ms` 和不保存历史的 `sqlite_save_ms` 为 `null`。
@@ -71,17 +79,11 @@ Responses 在 LiteRT 流结束时发送文本完成事件。每次生成读取�
 
 服务日志用相同的响应 ID 分行显示思考级别和预算、图片尺寸及读入和重编码耗时、推理名额等待和引擎锁等待、生成及会话清理。`first output` 行记录从收到请求和从启动 LiteRT 生成到第一个输出块的耗时，对应 `performance.first_chunk_ms` 和 `performance.first_chunk_from_generation_ms`。流式和非流式 Responses 都会记录，首块可能包含文本、思考通道内容或工具调用。SSE 心跳、`response.created` 以及 LiteRT 终止消息不计入首块。流式请求另外记录首段可见文本的时间。`performance.runtime` 中的预填充和解码耗时按 LiteRT 报告的 token 数和速度估算。执行器报告的细分时间记录在 `executor_latencies_ms`，缺少数据时该数组为空。总生成耗时还可能包含视觉编码、后端调度和其他等待，各项时间不能直接相加。
 
-Responses 流式请求在刷新 `data: [DONE]` 后停止心跳并立即结束 HTTP 响应体。每条 Responses 请求使用独立会话，结束时跳过为复用当前会话而进行的思考通道 KV 缓存回填。通过 `previous_response_id` 续聊时，会在新会话里重放已保存的可见消息。LiteRT 清理会话期间，后续流式请求可以收到心跳，等待时间计入 `performance.phases_ms.inference_queue_ms`。清理超过 100 ms 时，日志会记录 `Conversation cleanup`。
+Responses 流式请求在刷新 `data: [DONE]` 后停止心跳并立即结束 HTTP 响应体。每条 Responses 请求使用独立会话，结束时跳过为复用当前会话而进行的思考通道 KV 缓存回填。通过 `previous_response_id` 续聊时，会在新会话里重放已保存的可见消息。LiteRT 清理会话期间，排队的流式请求可以收到心跳，等待时间计入 `performance.phases_ms.inference_queue_ms`。响应发送后的会话清理耗时单独记录在 `cleanup` 行。
 
 ## Responses 函数调用
 
-函数参数使用 `jsonschema` 校验。安装或升级后，将依赖安装到运行 LiteRT-LM 的 Python 环境。
-
-```bash
-uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-api.txt
-```
-
-使用离线虚拟环境时，将 `--python` 指向该环境的 Python。
+函数参数使用安装步骤中 `requirements-api.txt` 提供的 `jsonschema` 依赖校验。
 
 在 `POST /v1/responses` 中使用 Responses 的扁平函数定义：
 
@@ -121,6 +123,12 @@ uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r require
 也可以在 `input` 里重传完整的消息、`function_call` 项和对应的 `function_call_output` 项。要让模型在下一轮还能发起新调用，可再次传入 `tools`。支持 `tool_choice` 的 `auto`、`none`、`required` 和 `{"type":"function","name":"get_order_status"}`。并行结果按调用顺序还原；`parallel_tool_calls: false` 时每个响应最多返回一个调用。
 
 `stream: true` 时会发送 `response.function_call_arguments.delta`、`response.function_call_arguments.done` 和对应的输出项事件。Codex 的 `namespace` 工具会转换为模型可调用的函数，返回时保留原来的命名空间与名称。`custom` 文本工具也经过服务端转换，客户端仍收到 `custom_tool_call`，并用 `custom_tool_call_output` 回传结果。带语法约束的自定义工具由客户端校验原始输入。服务端识别 `web_search` 和 `web_search_preview`，同时跳过尚未实现的托管工具，例如 `file_search` 和 `tool_search`。
+
+### 函数参数校验和错误
+
+普通函数参数须为符合请求所声明 JSON Schema 的 JSON 对象。模型未生成要求的工具调用、调用了错误的工具，或参数不符合 Schema 时，非流式返回 HTTP 500 和 `error.code: server_error`。如果 SSE 已经开启，服务发送 `response.failed`，其中的 `response.error.code` 同为 `server_error`。两种格式都在 `message` 和服务日志里保留具体原因。工具 Schema 错误在开启 SSE 前返回 HTTP 400 和 `invalid_json_schema`，流开启后通过 `response.failed` 返回 `invalid_prompt`。
+
+空参数对象在符合 Schema 时有效。服务保留模型给出的参数值，哪些字段可以为 `null` 由请求的 Schema 决定。错误消息不会包含生成的参数值。Schema 可使用本地引用，校验时不会下载远程引用。
 
 ### 网页搜索
 
@@ -298,6 +306,8 @@ Responses 响应的 `reasoning.effort` 和推理日志显示实际采用的思�
 
 含图片的请求会输出 `vision · resolved backend`。这是 LiteRT CLI 根据模型配置和元数据选出并传给引擎的视觉后端。文本 decoder 可以使用不同的后端。发布版 Python 绑定没有导出视觉图的算子委派结果或每张图的 `Encode()` 时间。
 
+RTX 3090 实测的一个单图 OCR 样本，CPU 视觉热跑约 16.5 秒，切换到 `npu` 后约 2.9 秒。对比时请用同一张图、同一提示词和相同思考级别，主要看 `first chunk from generation`。
+
 需要逐图实测时，在与部署版本匹配的 LiteRT-LM 源码上应用包里的 `litert-vision-logging.patch`，用原来构建该版本原生库的设置重新构建并安装 `liblitert-lm.so`。补丁以 LiteRT-LM 的 `fc17a81321127fa4c75e377980af1991c6f475a2` 源码为基准。使用 NVIDIA 插件时保留原构建的 NVIDIA 支持和 SDK，确保原生库与 Python 绑定匹配。
 
 ```bash
@@ -316,5 +326,3 @@ journalctl -u qwen4-api --no-pager | rg 'VisionNative|resolved backend|first chu
 - `VisionNative graph` 分别报告编码器和可选适配器的编译后端与委派节点数。
 - `VisionNative delegate` 报告实际获得算子的加速器名称和算子数。若编译后端为 CPU，即使日志中还有 TensorRT 的文本推理信息，视觉编码也使用 CPU。
 - 每一行 `VisionNative encode … wall_ms=…` 对应一次原生 `Encode()`，计时从取得视觉执行器后开始，覆盖编码和可选适配器执行。并发时这些原生日志可能交错。
-
-Responses 对所有工具名和视觉后端走同一套函数调用流程。普通函数参数须为符合请求所声明 JSON Schema 的 JSON 对象。模型未生成要求的工具调用、调用了错误的工具，或参数不符合 Schema 时，非流式返回 HTTP 500 和 `error.code: server_error`。如果 SSE 已经开启，服务发送 `response.failed`，其中的 `response.error.code` 同为 `server_error`。两种格式都在 `message` 和服务日志里保留具体原因。工具 Schema 错误在开启 SSE 前返回 HTTP 400 和 `invalid_json_schema`，流开启后通过 `response.failed` 返回 `invalid_prompt`。空参数对象在符合 Schema 时有效。服务保留模型给出的参数值，可空字段由请求的 Schema 定义，错误消息不包含生成的参数值。Schema 可使用本地引用，校验时不会下载远程引用。
