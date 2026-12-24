@@ -27,7 +27,8 @@ ACCESS_LOG = re.compile(
 )
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 NATIVE_INFO = re.compile(r"^(?:INFO:\s*\[|I\d{4}\s)")
-COLORS = {"INFO": "36", "OK": "32", "WARN": "33", "ERROR": "31", "HTTP": "35",
+SERVER_READY = "Starting OpenAI-compatible API server"
+COLORS = {"INFO": "36", "OK": "32", "WARN": "33", "ERROR": "31", "HTTP": "35", "INFER": "36",
           "LiteRT": "90"}
 MODEL_IDS = {"q2": "qwen4-q2", "q3": "qwen4-q3", "q4": "qwen4-q4"}
 DEFAULTS = {
@@ -37,6 +38,7 @@ DEFAULTS = {
     "model": "qwen4-q2",
     "max_tokens": 131072,
     "preload": True,
+    "vision_backend": "auto",
     "litert_lm": "litert-lm",
     "verbose": False,
     "db_path": "./data/responses.sqlite3",
@@ -49,7 +51,7 @@ DEFAULTS = {
 CONFIG_GROUPS = {
     "server": {"host", "port", "litert_lm", "verbose"},
     "device": {"gpu"},
-    "model": {"id", "max_tokens", "preload"},
+    "model": {"id", "max_tokens", "preload", "vision_backend"},
     "responses": {"db_path", "max_entries", "max_mib", "max_entry_mib",
                   "max_concurrent", "disconnect_grace_seconds"},
 }
@@ -75,8 +77,10 @@ def print_server_line(line, *, verbose=False):
         client, method, path, status = access.groups()
         level = "ERROR" if status.startswith("5") else "HTTP"
         log(level, f"{status}  {method:<5}  {path.partition('?')[0]}  {client}")
-    elif line.startswith("Starting OpenAI-compatible API server"):
+    elif line.startswith(SERVER_READY):
         log("OK", line)
+    elif line.startswith(("Inference resp_", "VisionNative ")):
+        log("INFER", line)
     elif re.match(r"^(?:ERROR\b|F\d{4}\b|E\d{4}\b|Traceback\b)", line):
         log("ERROR", line)
     elif re.match(r"^(?:WARNING\b|W\d{4}\b)", line):
@@ -333,6 +337,8 @@ def parse_args():
         parser.error("--port must be between 1 and 65535")
     if args.max_tokens < 1:
         parser.error("--max-tokens must be positive")
+    if args.vision_backend not in {"auto", "cpu", "gpu", "npu"}:
+        parser.error("model.vision_backend must be auto, cpu, gpu, or npu")
     if args.max_entries < 1 or not 1 <= args.max_entry_mib <= args.max_mib:
         parser.error("responses.max_entries must be positive and 1 <= max_entry_mib <= max_mib")
     if args.max_concurrent < 1 or args.disconnect_grace_seconds < 0:
@@ -390,6 +396,38 @@ def log_api_addresses(host, port):
     log("INFO", "接口 · GET /v1/models · POST /v1/responses · POST /v1/chat/completions")
 
 
+def run_server_child(command, env, verbose):
+    ready = stopping = vision_error = delegate_error = False
+    with subprocess.Popen(
+        command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, errors="replace", start_new_session=True,
+    ) as server:
+        def stop_server(_signum, _frame):
+            nonlocal stopping
+            stopping = True
+            server.send_signal(signal.SIGINT)
+
+        handlers = {signum: signal.signal(signum, stop_server)
+                    for signum in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            for line in server.stdout:
+                print_server_line(line, verbose=verbose)
+                if ready:
+                    continue
+                message = ANSI_ESCAPE.sub("", line).strip()
+                ready = message.startswith(SERVER_READY)
+                vision_error |= "vision_litert_compiled_model_executor.cc" in message and "ERROR:" in message
+                delegate_error |= any(marker in message for marker in (
+                    "Failed to modify graph with delegate",
+                    "incompatible supported tensor buffer types",
+                ))
+            status = server.wait()
+        finally:
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
+    return status, status != 0 and not (ready or stopping) and vision_error and delegate_error
+
+
 def main():
     args = parse_args()
 
@@ -414,6 +452,7 @@ def main():
         return 1
     log("INFO", f"GPU {args.gpu} · {name} · 空闲 {free_mib} MiB · {uuid}")
     log("INFO", f"模型 {args.model} · TensorRT-RTX (npu) · 上下文 {args.max_tokens:,}")
+    log("INFO", f"视觉后端 · {args.vision_backend}")
     log("INFO", f"SQLite 历史 {args.db_path} · {args.max_entries:,} 条 / {args.max_mib} MiB"
                 f" · 单条 {args.max_entry_mib} MiB")
     log("INFO", f"Responses 并发 {args.max_concurrent} · 断线保留 {args.disconnect_grace_seconds} 秒")
@@ -427,11 +466,13 @@ def main():
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=uuid, PYTHONUNBUFFERED="1", QWEN4_API_KEYS_JSON="")
     env["QWEN4_MAX_CONCURRENT"] = str(args.max_concurrent)
     env["QWEN4_DISCONNECT_GRACE_SECONDS"] = str(args.disconnect_grace_seconds)
-    config = {"default": {"backend": "npu", "max_num_tokens": args.max_tokens,
-                          "thinking": True, "thinking_budget": 1024}}
+    native_defaults = {"backend": "npu", "max_num_tokens": args.max_tokens,
+                       "thinking": True, "thinking_budget": 1024}
+    if args.vision_backend != "auto":
+        native_defaults["vision_backend"] = args.vision_backend
     with tempfile.TemporaryDirectory(prefix="qwen4-serve-") as directory:
         config_path = Path(directory) / "config.json"
-        config_path.write_text(json.dumps(config), encoding="utf-8")
+        config_path.write_text(json.dumps({"default": native_defaults}), encoding="utf-8")
         web_search_path = Path(directory) / "web-search.json"
         web_search_path.touch(mode=0o600)
         web_search_path.write_text(json.dumps(asdict(args.web_search)), encoding="utf-8")
@@ -450,18 +491,12 @@ def main():
             command.append("--verbose")
         if args.preload:
             command.extend(["--preload-model", args.model])
-        with subprocess.Popen(
-            command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, errors="replace", start_new_session=True,
-        ) as server:
-            def stop_server(_signum, _frame):
-                server.send_signal(signal.SIGINT)
-
-            signal.signal(signal.SIGINT, stop_server)
-            signal.signal(signal.SIGTERM, stop_server)
-            for line in server.stdout:
-                print_server_line(line, verbose=args.verbose)
-            status = server.wait()
+        status, vision_delegate_failed = run_server_child(command, env, args.verbose)
+        if args.vision_backend == "gpu" and vision_delegate_failed:
+            log("WARN", "GPU 视觉委派初始化失败，使用 CPU 视觉后端重启一次。")
+            native_defaults["vision_backend"] = "cpu"
+            config_path.write_text(json.dumps({"default": native_defaults}), encoding="utf-8")
+            status, _ = run_server_child(command, env, args.verbose)
     if status:
         log("ERROR", f"LiteRT-LM 已退出，退出码 {status}")
     else:

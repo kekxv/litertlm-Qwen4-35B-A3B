@@ -24,6 +24,8 @@ device:
 model:
   id: qwen4-q2
   max_tokens: 131072
+  # auto 使用模型默认值。cpu、gpu（LiteRT GPU 委派）或 npu（NVIDIA 上为 TensorRT-RTX）。
+  vision_backend: auto
   # 启动时加载模型并进行一次短文本预热。
   preload: true
 

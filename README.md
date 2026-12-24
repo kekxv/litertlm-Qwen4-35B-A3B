@@ -69,9 +69,19 @@ systemctl start qwen4-api.service
 
 Responses 在 LiteRT 流结束时发送文本完成事件。每次生成读取一次 LiteRT benchmark 快照，`performance.phases_ms.benchmark_read_ms` 记录读取耗时。网页搜索可能触发多次生成，此时 token 数按各次生成累加，速度取最后一次生成，首 token 耗时取第一次生成。`generation_ms` 包含搜索等待，`web_search_ms` 单列这部分耗时。
 
+服务日志用相同的响应 ID 分行显示思考级别和预算、图片尺寸及读入和重编码耗时、推理名额等待和引擎锁等待、生成及会话清理。`first output` 行记录从收到请求和从启动 LiteRT 生成到第一个输出块的耗时，对应 `performance.first_chunk_ms` 和 `performance.first_chunk_from_generation_ms`。流式和非流式 Responses 都会记录，首块可能包含文本、思考通道内容或工具调用。SSE 心跳、`response.created` 以及 LiteRT 终止消息不计入首块。流式请求另外记录首段可见文本的时间。`performance.runtime` 中的预填充和解码耗时按 LiteRT 报告的 token 数和速度估算。执行器报告的细分时间记录在 `executor_latencies_ms`，缺少数据时该数组为空。总生成耗时还可能包含视觉编码、后端调度和其他等待，各项时间不能直接相加。
+
 Responses 流式请求在刷新 `data: [DONE]` 后停止心跳并立即结束 HTTP 响应体。每条 Responses 请求使用独立会话，结束时跳过为复用当前会话而进行的思考通道 KV 缓存回填。通过 `previous_response_id` 续聊时，会在新会话里重放已保存的可见消息。LiteRT 清理会话期间，后续流式请求可以收到心跳，等待时间计入 `performance.phases_ms.inference_queue_ms`。清理超过 100 ms 时，日志会记录 `Conversation cleanup`。
 
 ## Responses 函数调用
+
+函数参数使用 `jsonschema` 校验。安装或升级后，将依赖安装到运行 LiteRT-LM 的 Python 环境。
+
+```bash
+uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-api.txt
+```
+
+使用离线虚拟环境时，将 `--python` 指向该环境的 Python。
 
 在 `POST /v1/responses` 中使用 Responses 的扁平函数定义：
 
@@ -276,4 +286,35 @@ systemctl restart qwen4-api.service
 
 把示例地址换成实际图片 URL，也可以发送 `data:image/jpeg;base64,...`。`/v1/chat/completions` 使用 `image_url` 类型。Responses 的请求大小默认上限是 2 MiB，内嵌图片按 Base64 编码后的大小计算。当前 Q2 模型没有音频输入或输出能力。
 
-两个接口都在推理前按比例缩小图片。一般情况下长边最多 2048 像素；发送给模型的消息中有 15 张及以上图片时，长边最多 1024 像素；指定 `detail: low` 的图片或使用 `low` 思考级别的请求，长边最多 512 像素。小图保持原有尺寸。Responses 的 `performance.phases_ms.image_prepare_ms` 包括图片下载、缩放及转换为 LiteRT 输入的时间。
+两个接口都在推理前按比例缩小图片。省略 `detail` 或传 `auto` 时，思考级别为 `none` 或 `low` 的请求会使用 512 像素长边上限。显式传 `detail: low` 同样使用 512 像素上限。显式传 `detail: high` 时使用常规上限，适合保留证件小字，常规上限为 2048 像素，发送给模型的消息中有 15 张及以上图片时为 1024 像素。其他思考级别的自动分辨率也使用常规上限。小图保持原有尺寸。
+
+Responses 响应的 `reasoning.effort` 和推理日志显示实际采用的思考级别。请求中的 `temperature` 和 `top_p` 会传给 LiteRT 采样器。`performance.phases_ms.image_prepare_ms` 包括下载、缩放及转换为 LiteRT 输入的时间，LiteRT 内部的视觉编码计入 `generation_ms`。
+
+### 确认视觉编码器的后端和耗时
+
+可在 `config.yaml` 的现有 `model` 分组中设置 `vision_backend: gpu`，请求使用 LiteRT GPU 委派来运行视觉编码器。保留 `auto` 或省略这一项会使用模型元数据的默认值，`cpu` 会显式选择 CPU。修改后重启 `qwen4-api`，再发带图请求检查日志。服务的 `device.gpu` 用于 CUDA 设备绑定，视觉 GPU 委派能否使用以及如何选择物理卡取决于已安装的 LiteRT GPU 委派和驱动。启用预加载时，如果 GPU 视觉编译因委派或张量缓冲区不兼容而在启动阶段失败，服务会记录警告并用 CPU 视觉后端重启一次。本次回退只写入临时配置。若希望每次直接使用 CPU，将 `vision_backend` 设为 `cpu`。
+
+安装 NVIDIA SDK 插件的 RTX 机器可以设 `model.vision_backend: npu`，让视觉编码器走已加载的 TensorRT-RTX 编译插件。启动器会保留这一选择并报告原生初始化错误。LiteRT 的 NPU 视觉配置仍允许个别算子使用 CPU，`resolved backend npu` 只表示选择了这条路径。需要确认视觉图是否实际使用显卡时，检查下述原生委派日志中的 `role=encoder` 和对应节点数。
+
+含图片的请求会输出 `vision · resolved backend`。这是 LiteRT CLI 根据模型配置和元数据选出并传给引擎的视觉后端。文本 decoder 可以使用不同的后端。发布版 Python 绑定没有导出视觉图的算子委派结果或每张图的 `Encode()` 时间。
+
+需要逐图实测时，在与部署版本匹配的 LiteRT-LM 源码上应用包里的 `litert-vision-logging.patch`，用原来构建该版本原生库的设置重新构建并安装 `liblitert-lm.so`。补丁以 LiteRT-LM 的 `fc17a81321127fa4c75e377980af1991c6f475a2` 源码为基准。使用 NVIDIA 插件时保留原构建的 NVIDIA 支持和 SDK，确保原生库与 Python 绑定匹配。
+
+```bash
+# 在 LiteRT-LM 源码目录执行
+git apply --check /root/qwen4/litert-vision-logging.patch
+git apply /root/qwen4/litert-vision-logging.patch
+# Linux 的 Bazel C API 目标是 //c:litert-lm，沿用部署版本的构建选项
+```
+
+重启服务后用单请求测试 1 张图和 2 张图，方便把原生日志与响应 ID 对照。
+
+```bash
+journalctl -u qwen4-api --no-pager | rg 'VisionNative|resolved backend|first chunk from generation'
+```
+
+- `VisionNative graph` 分别报告编码器和可选适配器的编译后端与委派节点数。
+- `VisionNative delegate` 报告实际获得算子的加速器名称和算子数。若编译后端为 CPU，即使日志中还有 TensorRT 的文本推理信息，视觉编码也使用 CPU。
+- 每一行 `VisionNative encode … wall_ms=…` 对应一次原生 `Encode()`，计时从取得视觉执行器后开始，覆盖编码和可选适配器执行。并发时这些原生日志可能交错。
+
+Responses 对所有工具名和视觉后端走同一套函数调用流程。普通函数参数须为符合请求所声明 JSON Schema 的 JSON 对象。模型未生成要求的工具调用、调用了错误的工具，或参数不符合 Schema 时，非流式返回 HTTP 500 和 `error.code: server_error`。如果 SSE 已经开启，服务发送 `response.failed`，其中的 `response.error.code` 同为 `server_error`。两种格式都在 `message` 和服务日志里保留具体原因。工具 Schema 错误在开启 SSE 前返回 HTTP 400 和 `invalid_json_schema`，流开启后通过 `response.failed` 返回 `invalid_prompt`。空参数对象在符合 Schema 时有效。服务保留模型给出的参数值，可空字段由请求的 Schema 定义，错误消息不包含生成的参数值。Schema 可使用本地引用，校验时不会下载远程引用。

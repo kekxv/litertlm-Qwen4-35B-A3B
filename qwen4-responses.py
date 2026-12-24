@@ -66,9 +66,22 @@ def thinking_config(effort):
     return litert_lm.ThinkingConfig(enable_thinking=budget > 0, thinking_token_budget=budget)
 
 
-def resized_image_url(url, max_edge):
+def response_sampler_config(body):
+    parameters = {}
+    for name, maximum in (("temperature", 2), ("top_p", 1)):
+        value = body.get(name)
+        if value is None:
+            continue
+        if type(value) not in (int, float) or not 0 <= value <= maximum:
+            raise ValueError(f"{name} must be a number between 0 and {maximum}")
+        parameters[name] = value
+    return litert_lm.SamplerConfig(**parameters) if parameters else None
+
+
+def resized_image_url(url, max_edge, timing=None):
     from PIL import Image, ImageOps
 
+    started = time.perf_counter()
     if url.startswith("data:"):
         header, separator, encoded = url.partition(",")
         if not separator or not header.endswith(";base64"):
@@ -85,11 +98,16 @@ def resized_image_url(url, max_edge):
     else:
         raise ValueError("Image URLs must use HTTP(S) or a Base64 data URL")
 
+    if timing is not None:
+        timing.add_duration("image_read_ms", started)
+    started = time.perf_counter()
     try:
         with Image.open(BytesIO(data)) as source:
             image_format = source.format
             orientation = source.getexif().get(274, 1)
-            if max(source.size) > max_edge or orientation != 1 or image_format not in {"JPEG", "PNG"}:
+            original_edge = final_edge = max(source.size)
+            transformed = original_edge > max_edge or orientation != 1 or image_format not in {"JPEG", "PNG"}
+            if transformed:
                 if image_format == "JPEG":
                     source.draft("RGB", (max_edge, max_edge))
                 with ImageOps.exif_transpose(source) as image:
@@ -98,6 +116,7 @@ def resized_image_url(url, max_edge):
                     mode = "RGBA" if needs_alpha else "RGB"
                     with image.convert(mode) as converted, BytesIO() as result:
                         converted.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+                        final_edge = max(converted.size)
                         options = {"quality": 90} if image_format == "JPEG" else {}
                         converted.save(result, image_format, **options)
                         data = result.getvalue()
@@ -105,10 +124,18 @@ def resized_image_url(url, max_edge):
         raise ValueError("Could not decode or resize the input image") from error
 
     mime_type = "image/png" if image_format == "PNG" else "image/jpeg"
-    return f"data:{mime_type};base64,{base64.b64encode(data).decode('ascii')}"
+    encoded_url = f"data:{mime_type};base64,{base64.b64encode(data).decode('ascii')}"
+    if timing is not None:
+        images = timing.images
+        images["processed"] += 1
+        images["reencoded"] += int(transformed)
+        images["max_original_edge_px"] = max(images["max_original_edge_px"], original_edge)
+        images["max_input_edge_px"] = max(images["max_input_edge_px"], final_edge)
+        timing.add_duration("image_transform_ms", started)
+    return encoded_url
 
 
-def resample_images(messages, effort):
+def resample_images(messages, effort, timing=None):
     image_parts = []
     for message in messages:
         if not isinstance(message, dict):
@@ -120,6 +147,8 @@ def resample_images(messages, effort):
             if isinstance(part, dict) and part.get("type") == "image_url"
         )
 
+    if timing is not None:
+        timing.images["count"] = len(image_parts)
     default_edge = 1024 if len(image_parts) >= 15 else 2048
     resized = {}
     for part in image_parts:
@@ -130,10 +159,11 @@ def resample_images(messages, effort):
             raise ValueError("image parts require an image_url")
         url = image_url["url"]
         detail = part.get("detail", image_url.get("detail"))
-        max_edge = 512 if effort == "low" or detail == "low" else default_edge
+        auto_low = detail in (None, "auto") and effort in ("none", "low")
+        max_edge = 512 if detail == "low" or auto_low else default_edge
         cache_key = (url, max_edge)
         if cache_key not in resized:
-            resized[cache_key] = resized_image_url(url, max_edge)
+            resized[cache_key] = resized_image_url(url, max_edge, timing)
         part["image_url"] = {**image_url, "url": resized[cache_key]}
 
 
@@ -153,16 +183,25 @@ class ResponseTiming:
     def __init__(self):
         self.started = self.boundary = time.perf_counter()
         self.phases = {}
+        self.images = dict(count=0, processed=0, reencoded=0,
+                           max_original_edge_px=0, max_input_edge_px=0)
         self.first_text_ms = None
+        self.first_chunk_ms = None
+        self.first_chunk_from_generation_ms = None
         self.last_delta_at = None
         self.stream_ended_at = None
         self.runtime_wait_after_delta = 0.0
         self.engine_reused = False
+        self.vision_backend = None
 
     def end_phase(self, name):
         now = time.perf_counter()
         self.phases[name] = round((now - self.boundary) * 1000, 2)
         self.boundary = now
+
+    def add_duration(self, name, started):
+        duration = (time.perf_counter() - started) * 1000
+        self.phases[name] = round(self.phases.get(name, 0) + duration, 2)
 
     def record_delta(self):
         now = time.perf_counter()
@@ -195,6 +234,55 @@ class TurnStatistics:
         self.conversation = conversation
         self.timing = timing
         self.turns = []
+        self.executor_latencies = []
+        self.generation_started_at = None
+
+    def observe_chunks(self, prompt, **kwargs):
+        if self.generation_started_at is None:
+            self.generation_started_at = time.perf_counter()
+        for chunk in self.conversation.send_message_stream(prompt, **kwargs):
+            if chunk.finish_reason is not None:
+                self.record_executor_latencies(chunk)
+            elif self.timing.first_chunk_ms is None and (chunk.contents or chunk.channels or chunk.tool_calls):
+                now = time.perf_counter()
+                self.timing.first_chunk_ms = round((now - self.timing.started) * 1000, 2)
+                self.timing.first_chunk_from_generation_ms = round((now - self.generation_started_at) * 1000, 2)
+            yield chunk
+
+    def record_executor_latencies(self, message):
+        stats = getattr(message, "executor_stats", None)
+        if stats is None:
+            return
+        latencies = {}
+
+        def collect(node, path=""):
+            module = f"{path}{node.module_name}." if node.module_name else path
+            for name, value in node.latencies_in_microseconds.items():
+                latencies[f"{module}{name}"] = round(value / 1000, 2)
+            for substat in node.substats:
+                collect(substat, module)
+
+        collect(stats)
+        if latencies:
+            self.executor_latencies.append(latencies)
+
+    def estimated_runtime(self):
+        turns = self.turns or ((self.benchmark,) if self.benchmark is not None else ())
+
+        def estimate(count_attr, rate_attr):
+            durations = []
+            for turn in turns:
+                count, rate = getattr(turn, count_attr), getattr(turn, rate_attr)
+                if count <= 0 or rate <= 0 or not math.isfinite(rate):
+                    return None
+                durations.append(count / rate * 1000)
+            return round(sum(durations), 2) if durations else None
+
+        return {
+            "prefill_estimated_ms": estimate("last_prefill_token_count", "last_prefill_tokens_per_second"),
+            "decode_estimated_ms": estimate("last_decode_token_count", "last_decode_tokens_per_second"),
+            "executor_latencies_ms": self.executor_latencies,
+        }
 
     def read_benchmark(self):
         started = time.perf_counter()
@@ -203,9 +291,7 @@ class TurnStatistics:
         except (litert_lm.LiteRtLmError, AttributeError, RuntimeError):
             return None
         finally:
-            duration = (time.perf_counter() - started) * 1000
-            prior = self.timing.phases.get("benchmark_read_ms", 0)
-            self.timing.phases["benchmark_read_ms"] = round(prior + duration, 2)
+            self.timing.add_duration("benchmark_read_ms", started)
 
     def capture_turn(self):
         stats = self.read_benchmark()
@@ -245,12 +331,13 @@ class ObservedStream:
     # Reading the live conversation's token_count can synchronize the runtime.
     token_count = None
 
-    def __init__(self, conversation, timing, statistics, on_end, stream):
+    def __init__(self, conversation, timing, statistics, on_end, stream, prompt):
         self.conversation = conversation
         self.timing = timing
         self.statistics = statistics
         self.on_end = on_end
         self.stream = stream
+        self.prompt = prompt
 
     def __getattr__(self, name):
         return getattr(self.conversation, name)
@@ -258,10 +345,14 @@ class ObservedStream:
     def get_benchmark_info(self):
         return self.statistics.benchmark
 
-    def send_message_stream(self, prompt, **kwargs):
+    def send_message_stream(self, _prompt, **kwargs):
         self.stream.check_connected()
+        if self.conversation is self.statistics.conversation:
+            chunks = self.statistics.observe_chunks(self.prompt, **kwargs)
+        else:
+            chunks = self.conversation.send_message_stream(self.prompt, **kwargs)
         waiting_since = time.perf_counter()
-        for chunk in self.conversation.send_message_stream(prompt, **kwargs):
+        for chunk in chunks:
             self.stream.check_cancelled()
             self.timing.runtime_wait_after_delta += time.perf_counter() - waiting_since
             yield chunk
@@ -363,6 +454,35 @@ def native_tool_name(name, namespace):
     return f"{label[:51]}_{sha256(key).hexdigest()[:12]}"
 
 
+class InvalidToolOutput(ValueError):
+    pass
+
+
+class InvalidToolSchema(ValueError):
+    pass
+
+
+class ToolValidationUnavailable(RuntimeError):
+    pass
+
+
+def function_validator(name, schema):
+    try:
+        from jsonschema import Draft202012Validator
+        from jsonschema.exceptions import SchemaError
+        from jsonschema.validators import validator_for
+        from referencing import Registry
+    except ImportError as error:
+        raise ToolValidationUnavailable("Install requirements-api.txt in the LiteRT-LM Python environment") from error
+
+    validator = validator_for(schema, default=Draft202012Validator)
+    try:
+        validator.check_schema(schema)
+    except SchemaError:
+        raise InvalidToolSchema(f"Invalid parameters schema for function {name!r}") from None
+    return validator(schema, registry=Registry())
+
+
 def add_response_tool(bindings, tool, namespace=None):
     if not isinstance(tool, dict) or tool.get("type") not in ("function", "custom"):
         raise ValueError("Tool declarations must be functions or custom text tools")
@@ -379,7 +499,35 @@ def add_response_tool(bindings, tool, namespace=None):
         raise ValueError("Function parameters must be a JSON Schema object")
     if tool.get("strict") is not None and not isinstance(tool["strict"], bool):
         raise ValueError("Function strict must be a boolean")
-    bindings[alias] = {**tool, "namespace": namespace}
+    binding = {**tool, "namespace": namespace}
+    if tool["type"] == "function":
+        binding["validator"] = function_validator(name, tool.get("parameters") or {})
+    bindings[alias] = binding
+
+
+def validate_function_arguments(binding, arguments):
+    from referencing.exceptions import Unresolvable
+
+    name = binding["name"]
+    try:
+        if isinstance(arguments, str):
+            arguments = json.loads(arguments)
+        if not isinstance(arguments, dict):
+            raise ValueError
+        encoded = json.dumps(arguments, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError):
+        raise InvalidToolOutput(f"Function {name!r} did not produce a JSON object for its arguments") from None
+    try:
+        invalid = next(binding["validator"].iter_errors(arguments), None)
+    except Unresolvable:
+        raise InvalidToolSchema(f"Unresolvable parameters schema reference for function {name!r}") from None
+    if invalid is not None:
+        # Do not include generated argument values in errors or logs.
+        raise InvalidToolOutput(
+            f"Function {name!r} returned arguments that do not match its parameters schema"
+            f" (failed JSON Schema rule: {invalid.validator})"
+        )
+    return encoded
 
 
 def response_tools(body, web_search_enabled=True):
@@ -591,7 +739,7 @@ def input_messages(value):
 
 class ResponsesOutput(openai_common.OpenAIStreamFormatter):
     def __init__(self, model, previous_id, instructions, store, max_tokens,
-                 save_history, timing, tools, tool_bindings, choice, parallel):
+                 save_history, timing, tools, tool_bindings, choice, parallel, effort):
         super().__init__("", int(time.time()), model)
         self.statistics = None
         self.sequence = 0
@@ -611,6 +759,7 @@ class ResponsesOutput(openai_common.OpenAIStreamFormatter):
             "incomplete_details": None, "previous_response_id": previous_id,
             "instructions": instructions, "max_output_tokens": max_tokens, "store": store,
             "usage": None, "tools": tools, "tool_choice": choice, "parallel_tool_calls": parallel,
+            "reasoning": {"effort": effort, "summary": None},
         }
         self.message = {
             "id": f"msg_{uuid4().hex}", "type": "message", "role": "assistant",
@@ -676,11 +825,15 @@ class ResponsesOutput(openai_common.OpenAIStreamFormatter):
             function = call.get("function", {})
             binding = self.tool_bindings.get(function.get("name"))
             if self.choice == "none" or binding is None or binding["type"] == "web_search":
-                raise ValueError("The model emitted an unavailable tool")
+                raise InvalidToolOutput("The model called an unavailable tool")
+            if isinstance(self.choice, dict) and (
+                self.choice["type"], self.choice.get("name"), self.choice.get("namespace")
+            ) != (binding["type"], binding["name"], binding["namespace"]):
+                raise InvalidToolOutput("The model did not call the selected tool")
             custom = binding["type"] == "custom"
-            arguments = function.get("arguments", {})
+            arguments = function.get("arguments")
             if custom and (not isinstance(arguments, dict) or not isinstance(arguments.get("input"), str)):
-                raise ValueError("The model did not supply a text input for the custom tool")
+                raise InvalidToolOutput("The model did not supply a text input for the custom tool")
             item = {
                 "id": f"{'ctc' if custom else 'fc'}_{uuid4().hex}",
                 "type": "custom_tool_call" if custom else "function_call", "status": "completed",
@@ -691,7 +844,7 @@ class ResponsesOutput(openai_common.OpenAIStreamFormatter):
             if custom:
                 item["input"] = arguments["input"]
             else:
-                item["arguments"] = json.dumps(arguments, ensure_ascii=False)
+                item["arguments"] = validate_function_arguments(binding, arguments)
             self.has_tool_call = True
             index = len(self.items)
             self.items.append(item)
@@ -725,6 +878,9 @@ class ResponsesOutput(openai_common.OpenAIStreamFormatter):
             self.message["status"] = status
             self.message["content"] = [{"type": "output_text", "text": text, "annotations": []}]
         self.append_tool_calls(tool_calls)
+        if status == "completed" and (self.choice == "required" or isinstance(self.choice, dict)):
+            if not self.has_tool_call and not any(item["type"] == "web_search_call" for item in self.items):
+                raise InvalidToolOutput("The model did not return a required tool call")
         if usage is None:
             usage = self.statistics.usage()
         self.response.update(status=status, output=self.items, usage=usage)
@@ -740,26 +896,77 @@ class ResponsesOutput(openai_common.OpenAIStreamFormatter):
             self.statistics.benchmark, time.perf_counter() - self.timing.started,
         )
         performance.update(phases_ms=self.timing.phases, first_text_ms=self.timing.first_text_ms,
+                           first_chunk_ms=self.timing.first_chunk_ms,
+                           first_chunk_from_generation_ms=self.timing.first_chunk_from_generation_ms,
+                           images=self.timing.images,
+                           runtime=self.statistics.estimated_runtime(),
                            engine_reused=self.timing.engine_reused,
                            stream_tail_ms=self.timing.stream_tail())
         self.response["performance"] = performance
+        self.log_inference(performance, usage)
+        return self.response
+
+    def log_inference(self, performance, usage):
+        def durations(values):
+            return " · ".join(f"{key.removesuffix('_ms')} {value:.2f}ms"
+                              for key, value in values.items() if value is not None)
+
+        def phases(*names):
+            return durations({name: self.timing.phases.get(name) for name in names})
+
         prefill = performance["prefill_tokens_per_second"]
         decode = performance["decode_tokens_per_second"]
-        phases = " · ".join(
-            f"{name.removesuffix('_ms')} {duration:.2f}ms"
-            for name, duration in self.timing.phases.items() if duration is not None
+        effort = self.response["reasoning"]["effort"]
+        header = f"Inference {self.response['id']}"
+        runtime = performance["runtime"]
+        native_timing = durations({
+            "LiteRT TTFT": performance["time_to_first_token_ms"],
+            "prefill estimated": runtime["prefill_estimated_ms"],
+            "decode estimated": runtime["decode_estimated_ms"],
+        }) or "timing unavailable"
+        lines = [
+            f"{header} · summary · {self.response['status']} · total {performance['elapsed_ms']:.2f}ms"
+            f" · reasoning {effort} (budget {THINKING_BUDGETS[effort]} tokens)"
+            f" · input {usage['input_tokens']} tokens · output {usage['output_tokens']} tokens",
+            f"{header} · prepare · {phases('request_read_ms', 'input_prepare_ms', 'image_prepare_ms')}",
+        ]
+        images = self.timing.images
+        if images["count"]:
+            lines.append(
+                f"{header} · images · count {images['count']} · processed {images['processed']}"
+                f" · re-encoded {images['reencoded']}"
+                f" · longest edge {images['max_original_edge_px']} → {images['max_input_edge_px']}px"
+                f" · {phases('image_read_ms', 'image_transform_ms', 'message_translate_ms')}"
+            )
+            lines.append(
+                f"{header} · vision · resolved backend {self.timing.vision_backend or 'runtime default'}"
+                " · see VisionNative logs for graph delegation and per-image Encode"
+            )
+        runtime_phases = phases("inference_queue_ms", "engine_lock_wait_ms", "engine_acquire_ms",
+                                "conversation_setup_ms", "generation_ms", "web_search_ms")
+        lines.append(
+            f"{header} · runtime · {runtime_phases}"
+            f" · engine {'reused' if self.timing.engine_reused else 'new'}"
         )
+        first_output = durations({
+            "first chunk from request": performance["first_chunk_ms"],
+            "first chunk from generation": performance["first_chunk_from_generation_ms"],
+            "first text from request": performance["first_text_ms"],
+        })
+        lines.append(f"{header} · first output · {first_output or 'first chunk unavailable'}")
+        lines.append(
+            f"{header} · benchmark · prefill {prefill if prefill is not None else 'n/a'} tok/s"
+            f" · decode {decode if decode is not None else 'n/a'} tok/s · {native_timing}"
+        )
+        for index, latencies in enumerate(runtime["executor_latencies_ms"], 1):
+            lines.append(f"{header} · executor sample {index} · {durations(latencies)}")
         tail = performance["stream_tail_ms"]
-        if tail and tail["last_delta_to_stream_end"] is not None:
-            phases += (f" · stream_tail {tail['last_delta_to_stream_end']:.2f}ms"
-                       f" · runtime_wait_after_delta {tail['runtime_wait_after_last_delta']:.2f}ms"
-                       f" · terminal_ready {tail['stream_end_to_terminal_ready']:.2f}ms")
-        print(f"Inference {self.response['id']} · input {usage['input_tokens']} tokens"
-              f" · output {usage['output_tokens']} tokens"
-              f" · prefill {prefill if prefill is not None else 'n/a'} tok/s"
-              f" · decode {decode if decode is not None else 'n/a'} tok/s"
-              f" · total {performance['elapsed_ms']}ms · {phases}", flush=True)
-        return self.response
+        finish = phases("benchmark_read_ms", "sqlite_save_ms")
+        if tail:
+            finish = " · ".join(value for value in (finish, durations(tail)) if value)
+        if finish:
+            lines.append(f"{header} · finish · {finish}")
+        print("\n".join(lines), flush=True)
 
     def format_text_done(self):
         if self.message_index is None or self.text_finished:
@@ -783,14 +990,20 @@ class ResponsesOutput(openai_common.OpenAIStreamFormatter):
                                       item=self.message)
         return text_events + self.event(f"response.{response['status']}", response=response)
 
-    def format_failure(self, code, message):
-        self.response.update(status="failed", error={"code": code, "message": message}, store=False)
+    def format_failure(self, code, message, *, error_type=None, param=None):
+        print(f"ERROR: Inference {self.response['id']} · {code} · {message}", flush=True)
+        self.response.update(status="failed", store=False,
+                             error={"code": code, "message": message, "type": error_type, "param": param})
         return self.event("response.failed", response=self.response) + self.format_final()
 
     def format_error(self, error):
-        code = ("context_length_exceeded" if openai_common.is_context_length_exceeded_error(error)
-                else "server_error")
-        return self.format_failure(code, str(error))
+        if isinstance(error, InvalidToolSchema):
+            return self.format_failure("invalid_prompt", str(error),
+                                       error_type="invalid_request_error", param="tools")
+        if openai_common.is_context_length_exceeded_error(error):
+            return self.format_failure("invalid_prompt", str(error),
+                                       error_type="invalid_request_error", param="input")
+        return self.format_failure("server_error", str(error), error_type="server_error")
 
 
 class HostedSearchTurn:
@@ -876,7 +1089,7 @@ class HostedSearchTurn:
                 return
             calls = []
             final = None
-            for chunk in self.conversation.send_message_stream(prompt, **kwargs):
+            for chunk in self.statistics.observe_chunks(prompt, **kwargs):
                 if chunk.finish_reason is not None:
                     final = chunk
                     continue
@@ -911,16 +1124,17 @@ class HostedSearchTurn:
                 kwargs["max_output_tokens"] = remaining
             kwargs["tool_choice"] = "none" if self.calls >= self.search.settings.max_calls else "auto"
 
-    def collect(self, prompt, **kwargs):
-        text, calls, finish_reason = [], [], None
-        for chunk in self.send_message_stream(prompt, **kwargs):
-            if chunk.finish_reason is not None:
-                finish_reason = chunk.finish_reason
-                continue
-            text.extend(content.text for content in chunk.contents
-                        if isinstance(content, litert_lm.Content.Text))
-            calls.extend(call.to_json() for call in chunk.tool_calls)
-        return "".join(text), calls, finish_reason
+
+def collect_response_chunks(chunks):
+    text, calls, finish_reason = [], [], None
+    for chunk in chunks:
+        if chunk.finish_reason is not None:
+            finish_reason = chunk.finish_reason
+            continue
+        text.extend(content.text for content in chunk.contents
+                    if isinstance(content, litert_lm.Content.Text))
+        calls.extend(call.to_json() for call in chunk.tool_calls)
+    return "".join(text), calls, finish_reason
 
 
 class HeartbeatWriter:
@@ -1105,13 +1319,24 @@ class ResponsesHandler(openai_handler.OpenAIHandler):
 
     def send_error(self, code, message=None, explain=None, *, error_type=None, param=None, error_code=None):
         if self.responses_stream is None:
+            if code >= 500 and error_code is None:
+                error_code = "server_error"
             return super().send_error(code, message, explain, error_type=error_type,
                                       param=param, error_code=error_code)
         if not self.responses_stream.terminal and not self.responses_stream.disconnected:
             default = self.responses.get(code, ("Error", ""))[0]
-            error_code = error_code or ("model_not_found" if code == 404 else "server_error")
+            if code == 429:
+                sse_code = "rate_limit_exceeded"
+            elif 400 <= code < 500:
+                sse_code = "invalid_prompt"
+                error_type = error_type or "invalid_request_error"
+            else:
+                sse_code = "server_error"
+                error_type = error_type or "server_error"
             with suppress(ConnectionError):
-                self.wfile.write(self.responses_output.format_failure(error_code, explain or message or default))
+                self.wfile.write(self.responses_output.format_failure(
+                    sse_code, explain or message or default, error_type=error_type, param=param,
+                ))
 
     @contextmanager
     def open_responses_stream(self, output):
@@ -1217,7 +1442,14 @@ class ResponsesHandler(openai_handler.OpenAIHandler):
             max_tokens = openai_common.parse_positive_int_param(body, "max_output_tokens")
             effort = reasoning_effort(body)
             thinking = thinking_config(effort)
+            sampler = response_sampler_config(body)
             response_format = openai_common.parse_response_format(body)
+        except ToolValidationUnavailable as error:
+            self.send_error(503, str(error))
+            return
+        except InvalidToolSchema as error:
+            self.send_error(400, str(error), param="tools", error_code="invalid_json_schema")
+            return
         except ValueError as error:
             self.send_error(400, str(error))
             return
@@ -1248,8 +1480,10 @@ class ResponsesHandler(openai_handler.OpenAIHandler):
         timing.end_phase("input_prepare_ms")
         prepared = deepcopy(prefix + messages)
         try:
-            resample_images(prepared, effort)
+            resample_images(prepared, effort, timing)
+            translate_started = time.perf_counter()
             translated = translate_response_messages(prepared)
+            timing.add_duration("message_translate_ms", translate_started)
         except ImportError:
             self.send_error(503, "Image resampling requires Pillow in the LiteRT-LM Python environment")
             return
@@ -1276,11 +1510,12 @@ class ResponsesHandler(openai_handler.OpenAIHandler):
             return self.history.save(response_id, model_id, messages + search_history + [assistant])
 
         output = ResponsesOutput(model, previous_id, instructions, store, max_tokens,
-                                 save_history, timing, tools, tool_bindings, choice, parallel)
+                                 save_history, timing, tools, tool_bindings, choice, parallel, effort)
 
         def run_inference():
             nonlocal search_turn
             with self.server.engine_lock:
+                timing.end_phase("engine_lock_wait_ms")
                 if stream:
                     self.responses_stream.check_connected()
                 previous_engine = self.server.litert_lm_engine
@@ -1289,16 +1524,18 @@ class ResponsesHandler(openai_handler.OpenAIHandler):
                     return
                 timing.engine_reused = engine is previous_engine
                 resolved_model = getattr(self.server, "resolved_model_id", None) or model_id
+                vision_backend = self.server.vision_backend
+                timing.vision_backend = vision_backend.get_name() if vision_backend is not None else None
             if stream:
                 self.responses_stream.check_connected()
             timing.end_phase("engine_acquire_ms")
             token_limit = openai_common.resolve_max_output_tokens(max_tokens, model_id=resolved_model)
-            stream_sent_at = None
+            response_sent_at = None
             try:
                 with engine.create_conversation(
                     messages=translated[:-1], automatic_tool_calling=False,
                     tools=native_function_tools(tool_bindings) if tool_bindings else None,
-                    thinking_config=thinking, allow_file_paths=False,
+                    thinking_config=thinking, sampler_config=sampler, allow_file_paths=False,
                     # Responses replays saved messages in a new conversation on every request.
                     filter_channel_content_from_kv_cache=False,
                     constrained_decoding_config=litert_lm.ConstrainedDecodingConfig(
@@ -1329,8 +1566,8 @@ class ResponsesHandler(openai_handler.OpenAIHandler):
                         with self.responses_stream.watch_conversation(conversation):
                             self.stream_response(
                                 ObservedStream(search_turn or conversation, timing, statistics,
-                                               finish_text, self.responses_stream),
-                                prompt, output,
+                                               finish_text, self.responses_stream, prompt),
+                                "[Responses input]", output,
                                 max_completion_tokens=token_limit, tool_choice=tool_choice,
                                 response_format=response_format,
                             )
@@ -1340,17 +1577,13 @@ class ResponsesHandler(openai_handler.OpenAIHandler):
                             self.close_connection = True
                             with suppress(OSError):
                                 self.connection.shutdown(socket.SHUT_WR)
-                            stream_sent_at = time.perf_counter()
+                            response_sent_at = time.perf_counter()
                         return
                     generation = {"max_output_tokens": token_limit, "response_format": response_format,
                                   "tool_choice": tool_choice}
-                    if search_turn is not None:
-                        text, calls, finish_reason = search_turn.collect(prompt, **generation)
-                    else:
-                        answer = conversation.send_message(prompt, **generation)
-                        text = str(answer)
-                        calls = [call.to_json() for call in getattr(answer, "tool_calls", ())]
-                        finish_reason = answer.finish_reason
+                    stream_chunks = (search_turn.send_message_stream if search_turn is not None
+                                     else statistics.observe_chunks)
+                    text, calls, finish_reason = collect_response_chunks(stream_chunks(prompt, **generation))
                     timing.end_phase("generation_ms")
                     usage = statistics.usage()
                     finish = openai_common.openai_finish_reason(
@@ -1365,27 +1598,30 @@ class ResponsesHandler(openai_handler.OpenAIHandler):
                     self.end_headers()
                     self.headers_sent = True
                     self.wfile.write(payload)
+                    response_sent_at = time.perf_counter()
             finally:
-                if stream_sent_at is not None:
-                    cleanup_ms = (time.perf_counter() - stream_sent_at) * 1000
-                    if cleanup_ms >= 100:
-                        print(f"Conversation cleanup {output.response['id']} · {cleanup_ms:.2f}ms"
-                              " after sending SSE EOF", flush=True)
+                if response_sent_at is not None:
+                    cleanup_ms = (time.perf_counter() - response_sent_at) * 1000
+                    print(f"Inference {output.response['id']} · cleanup · {cleanup_ms:.2f}ms"
+                          " after response sent", flush=True)
 
         with ExitStack() as request:
             try:
                 if stream:
                     request.enter_context(self.open_responses_stream(output))
                 with self.server.inference_slot((model_id, backend, context), self.responses_stream):
-                    if stream:
-                        timing.end_phase("inference_queue_ms")
+                    timing.end_phase("inference_queue_ms")
                     run_inference()
+            except InvalidToolSchema as error:
+                self.send_error(400, str(error), param="tools", error_code="invalid_json_schema")
+            except InvalidToolOutput as error:
+                self.send_error(500, str(error), error_code="server_error")
             except Exception as error:
                 if stream and (isinstance(error, ConnectionError) or (
                     self.responses_stream is None and isinstance(error, TimeoutError)
                 )):
                     return
-                self.handle_inference_error(error, model, prompt)
+                self.handle_inference_error(error, model, None if timing.images["count"] else prompt)
                 if stream and self.responses_stream is not None and not self.responses_stream.terminal:
                     with suppress(ConnectionError):
                         self.wfile.write(output.format_error(error))

@@ -1,0 +1,94 @@
+diff --git a/runtime/executor/vision_litert_compiled_model_executor.cc b/runtime/executor/vision_litert_compiled_model_executor.cc
+--- a/runtime/executor/vision_litert_compiled_model_executor.cc
++++ b/runtime/executor/vision_litert_compiled_model_executor.cc
+@@ -15,8 +15,10 @@
+ #include "runtime/executor/vision_litert_compiled_model_executor.h"
+
+ #include <algorithm>
++#include <chrono>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdio>
+ #include <cstring>
+ #include <limits>
+ #include <memory>
+@@ -75,6 +77,55 @@
+ namespace litert::lm {
+ namespace {
+
++// Use stderr so the server can keep this diagnostic visible at WARN level.
++void LogVisionDelegation(absl::string_view role, Backend backend,
++                         const CompiledModel& model) {
++  const auto role_name = std::string(role);
++  const auto backend_name = absl::StrCat(backend);
++  auto stats = model.GetDelegationMetrics();
++  if (!stats.HasValue()) {
++    std::fprintf(stderr,
++                 "VisionNative graph role=%s backend=%s delegation=unavailable\n",
++                 role_name.c_str(), backend_name.c_str());
++    return;
++  }
++  int delegated_nodes = 0;
++  for (const auto& accelerator : stats->accelerators) {
++    delegated_nodes += accelerator.delegated_node_count;
++    std::fprintf(
++        stderr,
++        "VisionNative delegate role=%s accelerator=%s hardware_mask=%u "
++        "nodes=%d partitions=%d\n",
++        role_name.c_str(), accelerator.accelerator_name.c_str(),
++        static_cast<unsigned>(accelerator.hardware_type),
++        accelerator.delegated_node_count, accelerator.partition_count);
++  }
++  std::fprintf(stderr,
++               "VisionNative graph role=%s backend=%s total_nodes=%d "
++               "delegated_nodes=%d undelegated_nodes=%d\n",
++               role_name.c_str(), backend_name.c_str(), stats->total_node_count,
++               delegated_nodes, stats->total_node_count - delegated_nodes);
++}
++
++// Time each image at the native Encode boundary, after executor acquisition.
++class ScopedVisionEncodeLog {
++ public:
++  explicit ScopedVisionEncodeLog(Backend backend) : backend_(backend) {}
++
++  ~ScopedVisionEncodeLog() {
++    const auto elapsed = Clock::now() - start_;
++    const double duration_ms =
++        std::chrono::duration<double, std::milli>(elapsed).count();
++    std::fprintf(stderr, "VisionNative encode encoder_backend=%s wall_ms=%.3f\n",
++                 absl::StrCat(backend_).c_str(), duration_ms);
++  }
++
++ private:
++  using Clock = std::chrono::steady_clock;
++  Backend backend_;
++  Clock::time_point start_ = Clock::now();
++};
++
+ constexpr absl::string_view kVisionModuleName = "Vision";
+ constexpr absl::string_view kVisionNumImagesMetric = "Vision num images";
+ constexpr absl::string_view kVisionNumPatchesMetric = "Vision num patches";
+@@ -432,6 +483,7 @@
+
+   LITERT_ASSIGN_OR_RETURN(auto compiled_model,
+                           CompiledModel::Create(env, model->Get(), options));
++  LogVisionDelegation(role_name, backend, compiled_model);
+   auto submodel =
+       absl::WrapUnique(new VisionSubmodel(*model, std::move(compiled_model)));
+
+@@ -552,6 +604,7 @@
+ absl::StatusOr<ExecutorVisionData>
+ VisionLiteRtCompiledModelExecutor::EncodeImageTensor(
+     const litert::TensorBuffer& input_image_tensor, CancellationLatch* latch) {
++  ScopedVisionEncodeLog encode_log(vision_executor_settings_.GetEncoderBackend());
+   ScopedLatency scoped_total_latency(latency_stats_);
+   LITERT_ASSIGN_OR_RETURN(auto& encoder_input_buffers,
+                           vision_encoder_->GetOrCreateInputBuffers(0));
+@@ -679,6 +732,7 @@
+ VisionLiteRtCompiledModelExecutor::EncodeInputMaps(
+     const absl::flat_hash_map<std::string, litert::TensorBuffer>& input_maps,
+     CancellationLatch* latch) {
++  ScopedVisionEncodeLog encode_log(vision_executor_settings_.GetEncoderBackend());
+   ScopedLatency scoped_total_latency(latency_stats_);
+
+   // Note: `positions_xy` is only required by transformer (ViT) encoders. Single
