@@ -1,0 +1,28 @@
+server:
+  host: 127.0.0.1
+  port: 9379
+  litert_lm: litert-lm
+  # false 隐藏底层 INFO，保留请求、警告和错误日志。
+  verbose: false
+
+# 使用 python3 serve-qwen4.py --create-key ci 生成并添加密钥。
+api-key: []
+
+device:
+  # nvidia-smi 中的编号，也可填物理 GPU UUID。
+  gpu: 1
+
+model:
+  id: qwen4-q2
+  max_tokens: 131072
+  # 启动时加载模型并进行一次短文本预热。
+  preload: true
+
+responses:
+  # 相对路径以本配置文件所在目录为基准。
+  db_path: ./data/responses.sqlite3
+  # 达到任一上限就淘汰最旧的记录。容量按已保存的历史内容计算。
+  max_entries: 4096
+  max_mib: 256
+  # 同时限制单条历史和单次 Responses 请求体的大小。
+  max_entry_mib: 2

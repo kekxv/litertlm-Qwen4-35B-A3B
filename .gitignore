@@ -1,0 +1,17 @@
+# Local configuration and credentials
+/config.yaml
+/.config.yaml.lock
+/api-key
+
+# Runtime data and generated packages
+/data/
+*.sqlite3
+*.sqlite3-*
+*.zip
+
+# Python and workspace metadata
+__pycache__/
+/.venv/
+/.agents/
+/.aws/
+/.codex/

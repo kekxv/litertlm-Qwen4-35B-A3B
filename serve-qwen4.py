@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""Start the LiteRT-LM OpenAI server on a selected NVIDIA GPU."""
+
+import argparse
+from datetime import datetime
+import fcntl
+from ipaddress import IPv4Address
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from textwrap import indent
+
+
+ACCESS_LOG = re.compile(
+    r'^(\S+) - - \[[^\]]+\] "(\S+) (\S+) HTTP/[\d.]+" (\d{3})\b'
+)
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+NATIVE_INFO = re.compile(r"^(?:INFO:\s*\[|I\d{4}\s)")
+COLORS = {"INFO": "36", "OK": "32", "WARN": "33", "ERROR": "31", "HTTP": "35",
+          "LiteRT": "90"}
+MODEL_IDS = {"q2": "qwen4-q2", "q3": "qwen4-q3", "q4": "qwen4-q4"}
+DEFAULTS = {
+    "gpu": "1",
+    "host": "127.0.0.1",
+    "port": 9379,
+    "model": "qwen4-q2",
+    "max_tokens": 131072,
+    "preload": True,
+    "litert_lm": "litert-lm",
+    "verbose": False,
+    "db_path": "./data/responses.sqlite3",
+    "max_entries": 4096,
+    "max_mib": 256,
+    "max_entry_mib": 2,
+}
+CONFIG_GROUPS = {
+    "server": {"host", "port", "litert_lm", "verbose"},
+    "device": {"gpu"},
+    "model": {"id", "max_tokens", "preload"},
+    "responses": {"db_path", "max_entries", "max_mib", "max_entry_mib"},
+}
+DEFAULT_CONFIG = Path(__file__).resolve().with_name("config.yaml")
+KEY_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
+BEARER_TOKEN = re.compile(r"[A-Za-z0-9._~+/\-]+=*")
+
+
+def log(level, message):
+    label = f"{level:<6}"
+    if sys.stdout.isatty() and "NO_COLOR" not in os.environ:
+        label = f"\033[{COLORS[level]}m{label}\033[0m"
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"{timestamp}  {label}  {message}", flush=True)
+
+
+def print_server_line(line, *, verbose=False):
+    line = ANSI_ESCAPE.sub("", line).strip()
+    if not line or (not verbose and NATIVE_INFO.match(line)):
+        return
+    access = ACCESS_LOG.match(line)
+    if access:
+        client, method, path, status = access.groups()
+        level = "ERROR" if status.startswith("5") else "HTTP"
+        log(level, f"{status}  {method:<5}  {path.partition('?')[0]}  {client}")
+    elif line.startswith("Starting OpenAI-compatible API server"):
+        log("OK", line)
+    elif re.match(r"^(?:ERROR\b|F\d{4}\b|E\d{4}\b|Traceback\b)", line):
+        log("ERROR", line)
+    elif re.match(r"^(?:WARNING\b|W\d{4}\b)", line):
+        log("WARN", line)
+    else:
+        log("LiteRT", line)
+
+
+def yaml_module():
+    try:
+        import yaml
+    except ImportError as error:
+        raise ValueError("需要 PyYAML。Debian 可用 apt install python3-yaml 安装。") from error
+    return yaml
+
+
+def read_yaml(contents):
+    yaml = yaml_module()
+    try:
+        return yaml.safe_load(contents)
+    except yaml.YAMLError as error:
+        mark = getattr(error, "problem_mark", None)
+        location = f"第 {mark.line + 1} 行，第 {mark.column + 1} 列" if mark else "位置未知"
+        raise ValueError(f"YAML 格式错误（{location}）") from error
+
+
+def load_config(path):
+    contents = path.expanduser().read_text(encoding="utf-8")
+    data = json.loads(contents) if path.suffix.lower() == ".json" else read_yaml(contents)
+    return {} if data is None else data
+
+
+def parse_api_keys(items):
+    if items is None or items == "":
+        return {}
+    if not isinstance(items, list):
+        raise ValueError("api-key 必须是数组")
+    keys = {}
+    for index, item in enumerate(items, 1):
+        if isinstance(item, dict) and len(item) == 1:
+            name, token = next(iter(item.items()))
+        elif isinstance(item, str) and len(item.split()) == 2:
+            name, token = item.split()
+        else:
+            raise ValueError(f"api-key 第 {index} 项应为名称与密钥，例如 - ci: sk-...")
+        if not isinstance(name, str) or not KEY_NAME.fullmatch(name):
+            raise ValueError(f"api-key 第 {index} 项的名称无效")
+        if not isinstance(token, str) or not BEARER_TOKEN.fullmatch(token.strip()):
+            raise ValueError(f"api-key 第 {index} 项的密钥格式无效")
+        if name in keys:
+            raise ValueError(f"API Key 名称 {name!r} 已存在")
+        keys[name] = token.strip()
+    return keys
+
+
+def add_key_to_yaml(yaml, source, data, name, token):
+    entry = {name: token}
+    root = yaml.compose(source, Loader=yaml.SafeLoader)
+    item = yaml.safe_dump([entry], sort_keys=False, allow_unicode=True)
+    if root is None:
+        prefix = source.rstrip("\n") + "\n\n" if source else ""
+        return prefix + "api-key:\n" + indent(item, "  ")
+    if root.flow_style:
+        data["api-key"] = [*(data.get("api-key") or []), entry]
+        return yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+    value_node = next((value for key, value in root.value if key.value == "api-key"), None)
+    if value_node is None:
+        offset = root.end_mark.index
+        return source[:offset].rstrip("\n") + "\n\napi-key:\n" + indent(item, "  ") + source[offset:]
+    if isinstance(value_node, yaml.ScalarNode) or value_node.flow_style:
+        items = yaml.safe_dump([*(data["api-key"] or []), entry], sort_keys=False,
+                               allow_unicode=True)
+        start, end = value_node.start_mark.index, value_node.end_mark.index
+        return source[:start].rstrip(" \t") + "\n" + indent(items.rstrip("\n"), "  ") + source[end:]
+    offset = value_node.end_mark.index - value_node.end_mark.column
+    if value_node.end_mark.index == len(source) and value_node.end_mark.column:
+        offset = len(source)
+    separator = "\n" if offset > 0 and source[offset - 1] != "\n" else ""
+    return source[:offset] + separator + indent(item, " " * value_node.start_mark.column) + source[offset:]
+
+
+def remove_key_from_yaml(yaml, source, data, name):
+    root = yaml.compose(source, Loader=yaml.SafeLoader)
+    node = next(value for key, value in root.value if key.value == "api-key")
+    entries = [item for item in data["api-key"] if name not in parse_api_keys([item])]
+    start = node.start_mark.index
+    if node.flow_style:
+        replacement = yaml.safe_dump(entries, default_flow_style=True, width=4096).strip()
+        return source[:start] + replacement + source[node.end_mark.index:]
+
+    last = node.value[-1]
+    if isinstance(last, yaml.MappingNode) and not last.flow_style:
+        last = last.value[-1][1]
+    end = last.end_mark.index
+    column = node.start_mark.column
+    prefix = source[:start]
+    if entries:
+        block = yaml.safe_dump(entries, sort_keys=False, allow_unicode=True).rstrip("\n")
+        replacement = indent(block, " " * column).lstrip(" ")
+    else:
+        prefix, inlined = re.subn(r"(?m)^api-key:[ \t]*\n[ \t]*\Z", "api-key: ", prefix)
+        replacement = "[]" if inlined else " " * max(0, 2 - column) + "[]"
+    if source[end - 1] == "\n":
+        replacement += "\n"
+    return prefix + replacement + source[end:]
+
+
+def modify_key(path, name, *, delete=False):
+    if not KEY_NAME.fullmatch(name):
+        raise ValueError("名称须为 1–64 个字母、数字、点、下划线或连字符")
+    path = path.expanduser().resolve()
+    if path.suffix.lower() not in {".yaml", ".yml"}:
+        raise ValueError("修改 API Key 需要 YAML 配置文件")
+    yaml = yaml_module()
+    lock_path = path.with_name(f".{path.name}.lock")
+    with lock_path.open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        source = path.read_text(encoding="utf-8") if path.exists() else ""
+        data = read_yaml(source) if source.strip() else {}
+        if data is None and yaml.compose(source, Loader=yaml.SafeLoader) is None:
+            data = {}
+        if not isinstance(data, dict):
+            raise ValueError("配置文件顶层必须是键值映射")
+        keys = parse_api_keys(data.get("api-key", []))
+        if delete:
+            if name not in keys:
+                raise ValueError(f"API Key 名称 {name!r} 不存在")
+            del keys[name]
+            updated = remove_key_from_yaml(yaml, source, data, name)
+        else:
+            if name in keys:
+                raise ValueError(f"API Key 名称 {name!r} 已存在")
+            token = "sk-" + secrets.token_hex(32)
+            keys[name] = token
+            updated = add_key_to_yaml(yaml, source, data, name, token)
+        result = read_yaml(updated)
+        if (not isinstance(result, dict) or parse_api_keys(result.pop("api-key", None)) != keys
+                or result != {field: value for field, value in data.items() if field != "api-key"}):
+            raise ValueError("无法安全更新 api-key，请检查配置格式")
+        file = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                          prefix=f".{path.name}.", delete=False)
+        pending = Path(file.name)
+        try:
+            with file:
+                file.write(updated)
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
+    if delete:
+        print(f"已从 {path} 删除 API Key {name!r}")
+    else:
+        print(f"已将 API Key {name!r} 写入 {path}")
+        print(token)
+
+
+def list_keys(path):
+    data = load_config(path)
+    if not isinstance(data, dict):
+        raise ValueError("配置文件顶层必须是键值映射")
+    for name in parse_api_keys(data.get("api-key")):
+        print(name)
+
+
+def config_items(data):
+    if not isinstance(data, dict):
+        raise ValueError("配置文件顶层必须是键值映射")
+    for key, value in data.items():
+        if key == "api_key_file":
+            continue
+        if key not in CONFIG_GROUPS or (key == "model" and isinstance(value, str)):
+            yield key, value
+            continue
+        if not isinstance(value, dict):
+            raise ValueError(f"配置分组 {key!r} 必须是键值映射")
+        for name, setting in value.items():
+            if key == "server" and name == "api_key_file":
+                continue
+            if name not in CONFIG_GROUPS[key]:
+                raise ValueError(f"未知配置字段 {key}.{name}")
+            yield "model" if key == "model" and name == "id" else name, setting
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("gpu_pos", nargs="?", metavar="GPU")
+    parser.add_argument("quant", nargs="?", metavar="q2|q3|q4", choices=MODEL_IDS)
+    parser.add_argument("tokens_pos", nargs="?", metavar="CONTEXT", type=int)
+    parser.add_argument("--config", type=Path, help="launcher YAML configuration")
+    key_commands = parser.add_mutually_exclusive_group()
+    key_commands.add_argument("--create-key", metavar="NAME", help="generate an API key and save it to YAML")
+    key_commands.add_argument("--list-keys", action="store_true", help="list configured API key names")
+    key_commands.add_argument("--delete-key", metavar="NAME", help="delete a named API key from YAML")
+    parser.add_argument("--gpu", help="nvidia-smi index or GPU UUID")
+    parser.add_argument("--host")
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--model", help="imported model ID")
+    parser.add_argument("--max-tokens", type=int, help="context size")
+    parser.add_argument("--preload", action=argparse.BooleanOptionalAction,
+                        help="load the model and generate a warm-up token at startup")
+    parser.add_argument("--litert-lm", help="path to the CLI")
+    parser.add_argument("--verbose", action=argparse.BooleanOptionalAction,
+                        help="verbose LiteRT logs")
+    args = parser.parse_args()
+    if args.create_key is not None:
+        modify_key(args.config or DEFAULT_CONFIG, args.create_key)
+        raise SystemExit(0)
+    if args.list_keys:
+        list_keys(args.config or DEFAULT_CONFIG)
+        raise SystemExit(0)
+    if args.delete_key is not None:
+        modify_key(args.config or DEFAULT_CONFIG, args.delete_key, delete=True)
+        raise SystemExit(0)
+    settings = DEFAULTS.copy()
+    api_keys = {}
+    config_path = args.config or (DEFAULT_CONFIG if DEFAULT_CONFIG.is_file() else None)
+    if config_path:
+        try:
+            config_entries = list(config_items(load_config(config_path)))
+        except (OSError, ValueError) as error:
+            parser.error(f"无法读取配置 {config_path}: {error}")
+        for key, value in config_entries:
+            if key == "api-key":
+                try:
+                    api_keys = parse_api_keys(value)
+                except ValueError as error:
+                    parser.error(str(error))
+                continue
+            if key not in DEFAULTS:
+                parser.error(f"未知配置字段 {key!r}")
+            if key == "gpu" and type(value) is int:
+                value = str(value)
+            if type(value) is not type(DEFAULTS[key]):
+                parser.error(f"配置字段 {key!r} 的类型应为 {type(DEFAULTS[key]).__name__}")
+            settings[key] = value
+    positional = {
+        "gpu": args.gpu_pos,
+        "model": MODEL_IDS.get(args.quant),
+        "max_tokens": args.tokens_pos,
+    }
+    settings.update({key: value for key, value in positional.items() if value is not None})
+    settings.update({key: value for key, value in vars(args).items()
+                     if key in DEFAULTS and value is not None})
+    args = argparse.Namespace(**settings)
+    args.api_keys = api_keys
+    if not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535")
+    if args.max_tokens < 1:
+        parser.error("--max-tokens must be positive")
+    if args.max_entries < 1 or not 1 <= args.max_entry_mib <= args.max_mib:
+        parser.error("responses.max_entries must be positive and 1 <= max_entry_mib <= max_mib")
+    if not args.db_path.strip():
+        parser.error("responses.db_path must be a non-empty path")
+    config_dir = (config_path or DEFAULT_CONFIG).expanduser().absolute().parent
+    args.db_path = (config_dir / Path(args.db_path).expanduser()).resolve()
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", args.model) or args.model in {".", ".."}:
+        parser.error("--model must be a single imported model ID")
+    return args
+
+
+def cli_python(executable):
+    entrypoint = Path(executable).resolve()
+    with entrypoint.open("rb") as file:
+        shebang = file.readline(512).decode(errors="replace")
+    if shebang.startswith("#!"):
+        command = shlex.split(shebang[2:])
+        if command and re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", Path(command[-1]).name):
+            return command
+    for name in ("python", "python3"):
+        python = entrypoint.with_name(name)
+        if os.access(python, os.X_OK):
+            return [str(python)]
+    raise ValueError(f"无法从 {executable} 找到 LiteRT-LM 使用的 Python")
+
+
+def machine_ipv4_addresses():
+    try:
+        result = subprocess.run(
+            ["hostname", "-I"], check=True, capture_output=True, text=True, timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    addresses = {}
+    for value in result.stdout.split():
+        try:
+            address = IPv4Address(value)
+        except ValueError:
+            continue
+        if not (address.is_loopback or address.is_unspecified or address.is_multicast):
+            addresses.setdefault(str(address))
+    return list(addresses)
+
+
+def log_api_addresses(host, port):
+    addresses = machine_ipv4_addresses()
+    if addresses:
+        log("INFO", f"本机 IPv4 · {', '.join(addresses)}")
+    reachable_hosts = [host] if host != "0.0.0.0" else ["127.0.0.1", *addresses]
+    for address in reachable_hosts:
+        api_base = f"http://{address}:{port}/v1"
+        log("INFO", f"API Base URL · {api_base}")
+    log("INFO", "接口 · GET /v1/models · POST /v1/responses · POST /v1/chat/completions")
+
+
+def main():
+    args = parse_args()
+
+    executable = shutil.which(os.path.expanduser(args.litert_lm))
+    if not executable:
+        log("ERROR", "找不到 litert-lm，请用 --litert-lm 指定 CLI 路径。")
+        return 1
+    model_root = Path(os.environ.get("LITERT_LM_DIR") or Path.home() / ".litert-lm")
+    model_path = model_root / "models" / args.model / "model.litertlm"
+    if not model_path.is_file():
+        log("ERROR", f"找不到已导入的模型 {model_path}")
+        return 1
+
+    gpu = subprocess.run(
+        ["nvidia-smi", "-i", args.gpu, "--query-gpu=uuid,name,memory.free",
+         "--format=csv,noheader,nounits"],
+        check=True, capture_output=True, text=True, timeout=15,
+    )
+    uuid, name, free_mib = (field.strip() for field in gpu.stdout.strip().split(",", 2))
+    if not uuid.startswith("GPU-") or not free_mib.isdecimal():
+        log("ERROR", f"无法解析 GPU 信息 {gpu.stdout.strip()}")
+        return 1
+    log("INFO", f"GPU {args.gpu} · {name} · 空闲 {free_mib} MiB · {uuid}")
+    log("INFO", f"模型 {args.model} · TensorRT-RTX (npu) · 上下文 {args.max_tokens:,}")
+    log("INFO", f"SQLite 历史 {args.db_path} · {args.max_entries:,} 条 / {args.max_mib} MiB"
+                f" · 单条 {args.max_entry_mib} MiB")
+    log_api_addresses(args.host, args.port)
+    if args.api_keys:
+        log("INFO", "API 鉴权 · Authorization: Bearer")
+    elif args.host not in {"127.0.0.1", "localhost", "::1"}:
+        log("WARN", "接口没有 API Key 校验，请仅开放给可信网络。")
+
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=uuid, PYTHONUNBUFFERED="1", QWEN4_API_KEYS_JSON="")
+    config = {"default": {"backend": "npu", "max_num_tokens": args.max_tokens,
+                          "thinking": True, "thinking_budget": 1024}}
+    with tempfile.TemporaryDirectory(prefix="qwen4-serve-") as directory:
+        config_path = Path(directory) / "config.json"
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        if args.api_keys:
+            keys_path = Path(directory) / "api-keys.json"
+            keys_path.touch(mode=0o600)
+            keys_path.write_text(json.dumps(list(args.api_keys.values())), encoding="utf-8")
+            env["QWEN4_API_KEYS_JSON"] = str(keys_path)
+        command = [
+            *cli_python(executable), str(Path(__file__).resolve().with_name("qwen4-responses.py")),
+            str(config_path), args.host, str(args.port), str(args.db_path),
+            str(args.max_entries), str(args.max_mib), str(args.max_entry_mib), str(args.max_tokens),
+        ]
+        if args.verbose:
+            command.append("--verbose")
+        if args.preload:
+            command.extend(["--preload-model", args.model])
+        with subprocess.Popen(
+            command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, errors="replace", start_new_session=True,
+        ) as server:
+            def stop_server(_signum, _frame):
+                server.send_signal(signal.SIGINT)
+
+            signal.signal(signal.SIGINT, stop_server)
+            signal.signal(signal.SIGTERM, stop_server)
+            for line in server.stdout:
+                print_server_line(line, verbose=args.verbose)
+            status = server.wait()
+    if status:
+        log("ERROR", f"LiteRT-LM 已退出，退出码 {status}")
+    else:
+        log("INFO", "服务已停止。")
+    return status if status >= 0 else 128 - status
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except subprocess.CalledProcessError as error:
+        log("ERROR", (error.stderr or str(error)).strip())
+        sys.exit(1)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        log("ERROR", str(error))
+        sys.exit(1)
