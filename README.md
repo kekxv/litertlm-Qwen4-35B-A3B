@@ -143,6 +143,87 @@ curl -fsS http://127.0.0.1:9379/v1/responses \
   -d '{"model":"qwen4-q2","input":"请用一句话介绍你自己。","max_output_tokens":128}'
 ```
 
+## 从 Codex 或 Pi Agent 使用
+
+在运行客户端的机器上使用服务的 Base URL。同一台机器上可用 `http://127.0.0.1:9379/v1`；从其他机器访问时，将主机名换为服务端 IP，并确认服务监听在可访问的地址。客户端会自动添加 `/responses`。
+
+将本服务的 API Key 导入当前 Bash 会话。有鉴权时填写生成的密钥；服务关闭鉴权时可填写非空占位值 `local`。
+
+```bash
+read -rsp 'Qwen4 API Key: ' QWEN4_API_KEY
+printf '\n'
+export QWEN4_API_KEY
+```
+
+### Codex CLI
+
+安装 Codex CLI，可用 `npm install -g @openai/codex`。将以下内容写入 `~/.codex/qwen4.config.toml`，用单独的 profile 保留其他会话的默认模型。配置在 Codex CLI `0.180.0` 上验证过。 [Codex 高级配置](https://developers.openai.com/codex/config-advanced) · [CLI 参数](https://developers.openai.com/codex/cli/reference)
+
+```toml
+model = "qwen4-q2"
+model_provider = "litert"
+model_context_window = 131072
+model_reasoning_effort = "low"
+model_reasoning_summary = "none"
+web_search = "disabled"
+
+[model_providers.litert]
+name = "Qwen4 LiteRT-LM"
+base_url = "http://127.0.0.1:9379/v1"
+env_key = "QWEN4_API_KEY"
+wire_api = "responses"
+supports_websockets = false
+stream_idle_timeout_ms = 180000
+
+[tools.experimental_request_user_input]
+enabled = false
+
+[agents]
+enabled = false
+
+[features]
+goals = false
+send_message_to_user_async = false
+```
+
+```bash
+codex --profile qwen4
+codex exec --profile qwen4 --sandbox read-only '只回复 OK。'
+```
+
+该 profile 保留 Codex 的普通函数工具。若现有 MCP 配置或扩展引入了 `namespace`、`custom` 等工具，而服务返回 `Only custom tools of type function are available`，请在此 profile 中禁用对应的 MCP 服务或扩展。 [Codex 配置参考](https://developers.openai.com/codex/config-reference)
+
+### Pi Coding Agent
+
+安装 Pi，可用 `npm install -g @earendil-works/pi-coding-agent`。将下面的 `litert` 项合并进 `~/.pi/agent/models.json` 的 `providers`，保留已有 provider。这里用的是 `openai-responses`，API Key 从同一个环境变量读取。配置在 Pi `1.10.0` 上验证过。 [Pi 模型配置](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md#configure-a-compatible-endpoint)
+
+```json
+{
+  "providers": {
+    "litert": {
+      "baseUrl": "http://127.0.0.1:9379/v1",
+      "api": "openai-responses",
+      "apiKey": "$QWEN4_API_KEY",
+      "models": [{
+        "id": "qwen4-q2",
+        "name": "Qwen4 Q2 (LiteRT-LM)",
+        "reasoning": true,
+        "input": ["text", "image"],
+        "contextWindow": 131072,
+        "maxTokens": 4096
+      }]
+    }
+  }
+}
+```
+
+```bash
+pi --model litert/qwen4-q2 --thinking low
+pi -p --no-session --model litert/qwen4-q2 --thinking low '只回复 OK。'
+```
+
+若服务改过 `model.max_tokens`，请同步调整 Codex 的 `model_context_window` 或 Pi 的 `contextWindow`。首次验证可以先运行上面的单条提示词，再在交互模式中试一个本地文件读取任务。
+
 ## 图片输入
 
 图片请求需要 LiteRT-LM 的 Python 环境里已有 Pillow。已安装时可跳过这一步。通过 `uv tool` 安装的 LiteRT-LM 可这样安装：
