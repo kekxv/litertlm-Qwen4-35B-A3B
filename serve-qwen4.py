@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Start the LiteRT-LM OpenAI server on a selected NVIDIA GPU."""
+"""Start the LiteRT-LM OpenAI server with NVIDIA or AMD GPU support."""
 
 import argparse
 from dataclasses import asdict
@@ -32,12 +32,14 @@ COLORS = {"INFO": "36", "OK": "32", "WARN": "33", "ERROR": "31", "HTTP": "35", "
           "LiteRT": "90"}
 MODEL_IDS = {"q2": "qwen4-q2", "q3": "qwen4-q3", "q4": "qwen4-q4"}
 DEFAULTS = {
+    "platform": "nvidia",
     "gpu": "1",
     "host": "127.0.0.1",
     "port": 9379,
     "model": "qwen4-q2",
     "max_tokens": 131072,
     "preload": True,
+    "backend": "auto",
     "vision_backend": "auto",
     "litert_lm": "litert-lm",
     "verbose": False,
@@ -50,8 +52,8 @@ DEFAULTS = {
 }
 CONFIG_GROUPS = {
     "server": {"host", "port", "litert_lm", "verbose"},
-    "device": {"gpu"},
-    "model": {"id", "max_tokens", "preload", "vision_backend"},
+    "device": {"platform", "gpu"},
+    "model": {"id", "max_tokens", "preload", "backend", "vision_backend"},
     "responses": {"db_path", "max_entries", "max_mib", "max_entry_mib",
                   "max_concurrent", "disconnect_grace_seconds"},
 }
@@ -337,6 +339,10 @@ def parse_args():
         parser.error("--port must be between 1 and 65535")
     if args.max_tokens < 1:
         parser.error("--max-tokens must be positive")
+    if args.platform not in {"nvidia", "amd"}:
+        parser.error("device.platform must be nvidia or amd")
+    if args.backend not in {"auto", "cpu", "gpu", "npu"}:
+        parser.error("model.backend must be auto, cpu, gpu, or npu")
     if args.vision_backend not in {"auto", "cpu", "gpu", "npu"}:
         parser.error("model.vision_backend must be auto, cpu, gpu, or npu")
     if args.max_entries < 1 or not 1 <= args.max_entry_mib <= args.max_mib:
@@ -428,6 +434,19 @@ def run_server_child(command, env, verbose):
     return status, status != 0 and not (ready or stopping) and vision_error and delegate_error
 
 
+def bind_nvidia_gpu(selector, env):
+    gpu = subprocess.run(
+        ["nvidia-smi", "-i", selector, "--query-gpu=uuid,name,memory.free",
+         "--format=csv,noheader,nounits"],
+        check=True, capture_output=True, text=True, timeout=15,
+    )
+    uuid, name, free_mib = (field.strip() for field in gpu.stdout.strip().split(",", 2))
+    if not uuid.startswith("GPU-") or not free_mib.isdecimal():
+        raise ValueError(f"无法解析 GPU 信息 {gpu.stdout.strip()}")
+    env["CUDA_VISIBLE_DEVICES"] = uuid
+    log("INFO", f"GPU {selector} · {name} · 空闲 {free_mib} MiB · {uuid}")
+
+
 def main():
     args = parse_args()
 
@@ -441,17 +460,15 @@ def main():
         log("ERROR", f"找不到已导入的模型 {model_path}")
         return 1
 
-    gpu = subprocess.run(
-        ["nvidia-smi", "-i", args.gpu, "--query-gpu=uuid,name,memory.free",
-         "--format=csv,noheader,nounits"],
-        check=True, capture_output=True, text=True, timeout=15,
-    )
-    uuid, name, free_mib = (field.strip() for field in gpu.stdout.strip().split(",", 2))
-    if not uuid.startswith("GPU-") or not free_mib.isdecimal():
-        log("ERROR", f"无法解析 GPU 信息 {gpu.stdout.strip()}")
-        return 1
-    log("INFO", f"GPU {args.gpu} · {name} · 空闲 {free_mib} MiB · {uuid}")
-    log("INFO", f"模型 {args.model} · TensorRT-RTX (npu) · 上下文 {args.max_tokens:,}")
+    env = dict(os.environ, PYTHONUNBUFFERED="1", QWEN4_API_KEYS_JSON="")
+    if args.platform == "nvidia":
+        bind_nvidia_gpu(args.gpu, env)
+    else:
+        log("INFO", "AMD · GPU 设备由 LiteRT 和系统驱动选择")
+    backend = args.backend
+    if backend == "auto":
+        backend = "npu" if args.platform == "nvidia" else "gpu"
+    log("INFO", f"模型 {args.model} · 后端 {backend} · 上下文 {args.max_tokens:,}")
     log("INFO", f"视觉后端 · {args.vision_backend}")
     log("INFO", f"SQLite 历史 {args.db_path} · {args.max_entries:,} 条 / {args.max_mib} MiB"
                 f" · 单条 {args.max_entry_mib} MiB")
@@ -463,10 +480,9 @@ def main():
     elif args.host not in {"127.0.0.1", "localhost", "::1"}:
         log("WARN", "接口没有 API Key 校验，请仅开放给可信网络。")
 
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES=uuid, PYTHONUNBUFFERED="1", QWEN4_API_KEYS_JSON="")
     env["QWEN4_MAX_CONCURRENT"] = str(args.max_concurrent)
     env["QWEN4_DISCONNECT_GRACE_SECONDS"] = str(args.disconnect_grace_seconds)
-    native_defaults = {"backend": "npu", "max_num_tokens": args.max_tokens,
+    native_defaults = {"backend": backend, "max_num_tokens": args.max_tokens,
                        "thinking": True, "thinking_budget": 1024}
     if args.vision_backend != "auto":
         native_defaults["vision_backend"] = args.vision_backend

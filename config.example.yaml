@@ -18,11 +18,15 @@ web_search:
   timeout_seconds: 8
 
 device:
-  # nvidia-smi 中的编号，也可填物理 GPU UUID。
+  # nvidia（默认）或 amd。
+  platform: nvidia
+  # 仅用于 NVIDIA，填写 nvidia-smi 中的编号或物理 GPU UUID。
   gpu: 1
 
 model:
   id: qwen4-q2
+  # 文本后端。auto 在 NVIDIA 上使用 npu，在 AMD 上使用 gpu。
+  backend: auto
   max_tokens: 131072
   # auto 使用模型默认值。cpu、gpu（LiteRT GPU 委派）或 npu（NVIDIA 上为 TensorRT-RTX）。
   vision_backend: auto

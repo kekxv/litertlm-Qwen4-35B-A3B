@@ -4,12 +4,9 @@ After=network.target
 
 [Service]
 Type=simple
-User=root
-Group=root
-WorkingDirectory=/root/qwen4
-Environment=HOME=/root
-Environment=PATH=/root/.local/bin:/root/qwen4-offline/venv/bin:/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/usr/bin/python3 -u /root/qwen4/serve-qwen4.py
+WorkingDirectory=%h/qwen4
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -u serve-qwen4.py
 Restart=on-failure
 RestartSec=5s
 KillMode=mixed
@@ -20,4 +17,4 @@ StandardError=journal
 SyslogIdentifier=qwen4-api
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

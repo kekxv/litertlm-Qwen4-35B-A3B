@@ -2,42 +2,98 @@
 
 [English documentation](README.en.md)
 
-服务使用 `/root/qwen4` 下的脚本和 `config.yaml`，沿用 root 已导入的 `qwen4-q2`。安装前先退出正在前台运行的 Qwen4 API 或交互进程，释放端口和显存。
-
-从 Git 仓库部署时，将 `config.example.yaml` 复制为 `config.yaml`，再填写本机配置。含有 API Key 的本地配置由 Git 忽略。ZIP 部署包已将模板命名为 `config.yaml`。
+本服务通过 LiteRT-LM 运行 Qwen4，提供 `/v1/models`、`/v1/responses` 和 `/v1/chat/completions`。Linux 上可使用 NVIDIA TensorRT-RTX 或 LiteRT 的 WebGPU 路径。安装、导入模型和运行服务使用同一个账号。
 
 ## 安装或升级
 
-以 root 执行。以下命令会更新脚本和服务文件，并保留现有的 `config.yaml` 和 SQLite 数据库。
+部署目录可以自选。下例使用当前账号的 `$HOME/qwen4`。从 Git 部署时，进入仓库目录并在缺少 `config.yaml` 时执行 `cp config.example.yaml config.yaml`。从 ZIP 部署时，在下载目录执行以下命令，已有配置和数据库会保留。
 
 ```bash
-mkdir -p /root/qwen4
-unzip -o qwen4-systemd-code.zip -d /root/qwen4 -x config.yaml
-unzip -n qwen4-systemd-code.zip config.yaml -d /root/qwen4
-cd /root/qwen4
-uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-api.txt
-install -m 0644 /root/qwen4/qwen4-api.service /etc/systemd/system/qwen4-api.service
-systemctl daemon-reload
-systemctl enable qwen4-api.service
-systemctl restart qwen4-api.service
+QWEN4_DIR="$HOME/qwen4"
+mkdir -p "$QWEN4_DIR"
+unzip -o qwen4-systemd-code.zip -d "$QWEN4_DIR" -x config.yaml
+unzip -n qwen4-systemd-code.zip config.yaml -d "$QWEN4_DIR"
+cd "$QWEN4_DIR"
 ```
 
-系统 Python 需要 PyYAML。Debian 上可用 `apt install python3-yaml` 安装。`requirements-api.txt` 提供工具参数校验依赖，安装到 LiteRT-LM 使用的 Python。使用离线虚拟环境时，将上述 `--python` 的值替换为 `/root/qwen4-offline/venv/bin/python`。如果 LiteRT-LM 安装在其他目录，请在 `config.yaml` 的 `server.litert_lm` 中填写可执行文件的绝对路径。
+启动器需要 PyYAML，Debian 上可用 `sudo apt install python3-yaml` 安装。安装 LiteRT-LM 时，AMD 用下面的第一条命令，NVIDIA TensorRT-RTX 用第二条。在同一账号下安装 API 依赖并导入模型。已导入同名模型时可跳过导入。
 
-使用网页搜索时，在 LiteRT-LM 环境安装搜索依赖。命令见下方[网页搜索](#网页搜索)。
+```bash
+# AMD
+uv tool install --upgrade litert-lm-nightly
+# NVIDIA TensorRT-RTX
+uv tool install --upgrade litert-lm-nightly --with ai-edge-litert-sdk-nvidia-nightly
+```
 
-如果现有的 SQLite 数据库放在其他目录，将 `responses.db_path` 指向原数据库的绝对路径即可继续使用已有的 `previous_response_id`。默认数据库在 `/root/qwen4/data/responses.sqlite3`。
+```bash
+uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-api.txt
+litert-lm import --from-huggingface-repo=litert-community/Qwen4-35B-A3B \
+  qwen4-35b-a3b-q2.litertlm qwen4-q2
+```
+
+使用独立虚拟环境时，将 `server.litert_lm` 指向该环境里的 CLI 绝对路径，并把安装命令里的 `--python` 换成该环境的 Python。默认模型目录为运行账号的 `~/.litert-lm/models`。已有共享模型目录时，可设置 `LITERT_LM_DIR` 指向包含 `models/` 的目录，并给运行账号读取权限。用户服务需要在 systemd drop-in 中设置同一个环境变量。
+
+配置好 `config.yaml` 后，可在部署目录运行 `python3 serve-qwen4.py` 进行前台测试。使用 systemd 时，先退出前台进程。如果正在迁移旧的系统级服务，先用 `sudo systemctl disable --now qwen4-api.service` 停用旧服务，并迁移仍需保留的配置或历史。
+
+```bash
+install -Dm0644 qwen4-api.service "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/qwen4-api.service"
+systemctl --user daemon-reload
+```
+
+用户单元默认从 `%h/qwen4` 启动。如果部署在其他目录，先运行 `systemctl --user edit qwen4-api.service`，在 drop-in 中将 `WorkingDirectory` 改成实际的绝对路径，再启动服务。
+
+```ini
+[Service]
+WorkingDirectory=/srv/qwen4
+```
+
+```bash
+systemctl --user enable qwen4-api.service
+systemctl --user restart qwen4-api.service
+```
+
+如果服务需要在账号退出登录后继续运行并在开机时启动，可执行 `sudo loginctl enable-linger "$(id -un)"`。
+
+默认 SQLite 路径为 `config.yaml` 所在目录下的 `data/responses.sqlite3`。迁移时可以把 `responses.db_path` 指向原数据库的绝对路径，以便继续使用已保存的 `previous_response_id`。运行账号需要可写的数据库文件及其上级目录。网页搜索依赖见[网页搜索](#网页搜索)。
+
+## AMD 显卡
+
+Debian 上可用 `sudo apt install mesa-vulkan-drivers vulkan-tools` 安装 RADV 和诊断工具。用运行服务的账号检查 Vulkan 设备和 `/dev/dri/renderD*` 的访问权限，确认能看到 `AMD Radeon Graphics (RADV GFX1103_R1)` 一类的硬件设备。`llvmpipe` 是软件渲染器。
+
+```bash
+vulkaninfo --summary | grep -E 'deviceName|driverName'
+ls -l /dev/dri/renderD*
+```
+
+合并下面的键到现有配置。AMD 路径将文本后端设为 `gpu`，装有多个 Vulkan 设备时由 LiteRT 和系统驱动选择设备。`device.gpu` 和 `--gpu` 用于 NVIDIA 的 CUDA 设备选择。
+
+```yaml
+device:
+  platform: amd
+model:
+  backend: gpu
+  vision_backend: auto
+  max_tokens: 8192
+responses:
+  max_concurrent: 1
+```
+
+`device.platform` 默认是 `nvidia`。`model.backend` 默认是 `auto`，在 NVIDIA 上选择 `npu`，在 AMD 上选择 `gpu`。也可以显式填写 `cpu`、`gpu` 或 `npu`。
+
+可先用 `litert-lm run qwen4-q2 --backend=gpu --max-num-tokens=8192` 测试文本推理。文本能跑通后，用 `model.vision_backend: gpu` 单独测试 GPU 视觉编码，并检查带图请求的原生委派日志。显式选择 `cpu` 可验证视觉兼容性。
+
+在 GFX1103 一类共享内存设备上，示例中的 26.21 GiB 是 Vulkan 报告的堆预算，会随可用系统内存变化。带多个设备的 `vulkaninfo` 输出要按设备检查各自的内存堆。先用 8192 token 上下文和单并发测试，再按实际峰值逐步提高。RADV 能枚举设备只验证了 Vulkan 驱动这一层，LiteRT 的 WebGPU 构建、算子和缓冲区兼容性还需通过推理验证。参见 [Qwen4 的 LiteRT-LM 模型卡](https://huggingface.co/litert-community/Qwen4-35B-A3B)。
 
 `/v1/responses` 默认保存历史。保留上限为 4096 条和 256 MiB 的历史内容，达到任一上限时会淘汰旧记录。`responses.max_entry_mib` 默认是 2 MiB，同时限制单次请求体和单条保存记录。只有已保存且仍保留的响应可以通过 `previous_response_id` 续接。`store: false` 可关闭单次请求的持久化。
 
 ## 管理和查看日志
 
 ```bash
-systemctl status qwen4-api.service --no-pager
-journalctl -u qwen4-api.service -f -o cat
-systemctl restart qwen4-api.service
-systemctl stop qwen4-api.service
-systemctl start qwen4-api.service
+systemctl --user status qwen4-api.service --no-pager
+journalctl --user -u qwen4-api.service -f -o cat
+systemctl --user restart qwen4-api.service
+systemctl --user stop qwen4-api.service
+systemctl --user start qwen4-api.service
 ```
 
 修改 `config.yaml` 后重启服务。默认接口监听本机的 9379 端口。
@@ -137,12 +193,11 @@ Responses 流式请求在刷新 `data: [DONE]` 后停止心跳并立即结束 HT
 在部署目录把搜索依赖装到 LiteRT-LM 使用的 Python，再重启服务。
 
 ```bash
-cd /root/qwen4
 uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-search.txt
-sudo systemctl restart qwen4-api
+systemctl --user restart qwen4-api
 ```
 
-使用离线虚拟环境时，把 `--python` 的值换为 `/root/qwen4-offline/venv/bin/python`。搜索服务需要出站网络。
+使用离线虚拟环境时，把 `--python` 的值换为 `该环境的 Python 路径`。搜索服务需要出站网络。
 
 原有 `config.yaml` 可以直接使用以下默认值，也可以加入这段配置。
 
@@ -168,15 +223,14 @@ api-key:
   - user1: sk-example-user1
 ```
 
-进入安装目录运行以下命令生成实际密钥。命令会将密钥写入 YAML，并输出给调用者。已有同名密钥时会报错。配置文件包含明文密钥，生成命令将文件权限设为 `600`。如果手动编辑 YAML，也应执行 `chmod 600 /root/qwen4/config.yaml`。
+进入安装目录运行以下命令生成实际密钥。命令会将密钥写入 YAML，并输出给调用者。已有同名密钥时会报错。配置文件包含明文密钥，生成命令将文件权限设为 `600`。如果手动编辑 YAML，也应执行 `chmod 600 config.yaml`。
 
 ```bash
-cd /root/qwen4
 python3 serve-qwen4.py --create-key ci
 python3 serve-qwen4.py --create-key user1
 python3 serve-qwen4.py --list-keys
 python3 serve-qwen4.py --delete-key user1
-systemctl restart qwen4-api.service
+systemctl --user restart qwen4-api.service
 ```
 
 `--list-keys` 每行只输出一个名称。创建和删除密钥后重启服务，使修改生效。顶层 `api-key` 缺失或为空时关闭校验，旧的 `server.api_key_file` 字段可以删除。
@@ -270,12 +324,11 @@ pi -p --no-session --model litert/qwen4-q2 --thinking low '只回复 OK。'
 图片请求需要 LiteRT-LM 的 Python 环境里已有 Pillow。已安装时可跳过这一步。通过 `uv tool` 安装的 LiteRT-LM 可这样安装：
 
 ```bash
-cd /root/qwen4
 uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" Pillow
-systemctl restart qwen4-api.service
+systemctl --user restart qwen4-api.service
 ```
 
-如果使用离线虚拟环境，把 `--python` 后的路径改成 `/root/qwen4-offline/venv/bin/python`。离线安装时可以用自行准备的本地 Pillow wheel。
+如果使用离线虚拟环境，把 `--python` 后的路径改成 `该环境的 Python 路径`。离线安装时可以用自行准备的本地 Pillow wheel。
 
 当前 Qwen4 Q2 支持图片理解。`/v1/responses` 的用户消息可以同时包含 `input_text` 和 `input_image`：
 
@@ -300,7 +353,7 @@ Responses 响应的 `reasoning.effort` 和推理日志显示实际采用的思�
 
 ### 确认视觉编码器的后端和耗时
 
-可在 `config.yaml` 的现有 `model` 分组中设置 `vision_backend: gpu`，请求使用 LiteRT GPU 委派来运行视觉编码器。保留 `auto` 或省略这一项会使用模型元数据的默认值，`cpu` 会显式选择 CPU。修改后重启 `qwen4-api`，再发带图请求检查日志。服务的 `device.gpu` 用于 CUDA 设备绑定，视觉 GPU 委派能否使用以及如何选择物理卡取决于已安装的 LiteRT GPU 委派和驱动。启用预加载时，如果 GPU 视觉编译因委派或张量缓冲区不兼容而在启动阶段失败，服务会记录警告并用 CPU 视觉后端重启一次。本次回退只写入临时配置。若希望每次直接使用 CPU，将 `vision_backend` 设为 `cpu`。
+可在 `config.yaml` 的现有 `model` 分组中设置 `vision_backend: gpu`，请求使用 LiteRT GPU 委派来运行视觉编码器。保留 `auto` 或省略这一项会使用模型元数据的默认值，`cpu` 会显式选择 CPU。修改后重启 `qwen4-api`，再发带图请求检查日志。在 NVIDIA 上，`device.gpu` 用于 CUDA 设备绑定，视觉 GPU 委派能否使用以及如何选择物理卡取决于已安装的 LiteRT GPU 委派和驱动。启用预加载时，如果 GPU 视觉编译因委派或张量缓冲区不兼容而在启动阶段失败，服务会记录警告并用 CPU 视觉后端重启一次。本次回退只写入临时配置。若希望每次直接使用 CPU，将 `vision_backend` 设为 `cpu`。
 
 安装 NVIDIA SDK 插件的 RTX 机器可以设 `model.vision_backend: npu`，让视觉编码器走已加载的 TensorRT-RTX 编译插件。启动器会保留这一选择并报告原生初始化错误。LiteRT 的 NPU 视觉配置仍允许个别算子使用 CPU，`resolved backend npu` 只表示选择了这条路径。需要确认视觉图是否实际使用显卡时，检查下述原生委派日志中的 `role=encoder` 和对应节点数。
 
@@ -311,16 +364,17 @@ RTX 3090 实测的一个单图 OCR 样本，CPU 视觉热跑约 16.5 秒，切�
 需要逐图实测时，在与部署版本匹配的 LiteRT-LM 源码上应用包里的 `litert-vision-logging.patch`，用原来构建该版本原生库的设置重新构建并安装 `liblitert-lm.so`。补丁以 LiteRT-LM 的 `fc17a81321127fa4c75e377980af1991c6f475a2` 源码为基准。使用 NVIDIA 插件时保留原构建的 NVIDIA 支持和 SDK，确保原生库与 Python 绑定匹配。
 
 ```bash
-# 在 LiteRT-LM 源码目录执行
-git apply --check /root/qwen4/litert-vision-logging.patch
-git apply /root/qwen4/litert-vision-logging.patch
+# 在 LiteRT-LM 源码目录执行，改成实际部署目录
+QWEN4_DIR="$HOME/qwen4"
+git apply --check "$QWEN4_DIR/litert-vision-logging.patch"
+git apply "$QWEN4_DIR/litert-vision-logging.patch"
 # Linux 的 Bazel C API 目标是 //c:litert-lm，沿用部署版本的构建选项
 ```
 
 重启服务后用单请求测试 1 张图和 2 张图，方便把原生日志与响应 ID 对照。
 
 ```bash
-journalctl -u qwen4-api --no-pager | rg 'VisionNative|resolved backend|first chunk from generation'
+journalctl --user -u qwen4-api --no-pager | rg 'VisionNative|resolved backend|first chunk from generation'
 ```
 
 - `VisionNative graph` 分别报告编码器和可选适配器的编译后端与委派节点数。

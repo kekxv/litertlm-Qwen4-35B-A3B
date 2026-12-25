@@ -2,27 +2,83 @@
 
 [简体中文](README.md)
 
-This service runs an imported Qwen4 model through LiteRT-LM on NVIDIA. It serves `GET /v1/models`, `POST /v1/responses`, and `POST /v1/chat/completions`. The examples use `qwen4-q2` imported by root and a deployment directory of `/root/qwen4`.
+This service runs Qwen4 through LiteRT-LM and serves `/v1/models`, `/v1/responses`, and `/v1/chat/completions`. On Linux, it can use NVIDIA TensorRT-RTX or LiteRT's WebGPU path. Install the runtime, import the model, and run the service under the same account.
 
 ## Install or upgrade
 
-Stop any foreground instance before starting the systemd service so the port and GPU memory are available. The commands below preserve an existing `config.yaml` and SQLite database. Run them as root.
+Choose any deployment directory. The example uses `$HOME/qwen4`. For a Git deployment, open the checkout and run `cp config.example.yaml config.yaml` if the config is missing. For a ZIP deployment, run the following from the download directory. The commands preserve existing configuration and database files.
 
 ```bash
-mkdir -p /root/qwen4
-unzip -o qwen4-systemd-code.zip -d /root/qwen4 -x config.yaml
-unzip -n qwen4-systemd-code.zip config.yaml -d /root/qwen4
-cd /root/qwen4
-uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-api.txt
-install -m 0644 qwen4-api.service /etc/systemd/system/qwen4-api.service
-systemctl daemon-reload
-systemctl enable qwen4-api.service
-systemctl restart qwen4-api.service
+QWEN4_DIR="$HOME/qwen4"
+mkdir -p "$QWEN4_DIR"
+unzip -o qwen4-systemd-code.zip -d "$QWEN4_DIR" -x config.yaml
+unzip -n qwen4-systemd-code.zip config.yaml -d "$QWEN4_DIR"
+cd "$QWEN4_DIR"
 ```
 
-When deploying from Git, copy [config.example.yaml](config.example.yaml) to `config.yaml` if one does not exist. The system Python needs PyYAML. On Debian, install it with `apt install python3-yaml`. Install the dependencies in `requirements-api.txt` into the Python environment that runs LiteRT-LM. For the offline virtual environment, use `/root/qwen4-offline/venv/bin/python` as the value of `--python`. If LiteRT-LM is installed elsewhere, set `server.litert_lm` to the absolute path to its executable.
+The launcher needs PyYAML. On Debian, install it with `sudo apt install python3-yaml`. Use the first LiteRT-LM install command for AMD or the second for NVIDIA TensorRT-RTX. Install the API dependencies and import the model from the same account. Skip the import if you already have the model under that ID.
 
-To run in the foreground, use `python3 /root/qwen4/serve-qwen4.py --config /root/qwen4/config.yaml`.
+```bash
+# AMD
+uv tool install --upgrade litert-lm-nightly
+# NVIDIA TensorRT-RTX
+uv tool install --upgrade litert-lm-nightly --with ai-edge-litert-sdk-nvidia-nightly
+```
+
+```bash
+uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-api.txt
+litert-lm import --from-huggingface-repo=litert-community/Qwen4-35B-A3B \
+  qwen4-35b-a3b-q2.litertlm qwen4-q2
+```
+
+For a separate virtual environment, set `server.litert_lm` to the absolute path of its CLI and use its Python for `--python`. Models default to `~/.litert-lm/models` for the service account. To use shared models, set `LITERT_LM_DIR` to the directory containing `models/` and grant the service account read access. Set the same environment variable in the systemd drop-in when running as a user service.
+
+After editing `config.yaml`, run `python3 serve-qwen4.py` from the deployment directory for a foreground test. Stop that process before starting systemd. When migrating from the old system service, disable it with `sudo systemctl disable --now qwen4-api.service` and migrate any configuration or history you still need.
+
+```bash
+install -Dm0644 qwen4-api.service "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/qwen4-api.service"
+systemctl --user daemon-reload
+```
+
+The user unit starts in `%h/qwen4` by default. For a different deployment directory, run `systemctl --user edit qwen4-api.service` and set `WorkingDirectory` to its absolute path before starting the service.
+
+```ini
+[Service]
+WorkingDirectory=/srv/qwen4
+```
+
+```bash
+systemctl --user enable qwen4-api.service
+systemctl --user restart qwen4-api.service
+```
+
+To start the service at boot and keep it running after logout, run `sudo loginctl enable-linger "$(id -un)"`.
+
+## AMD GPUs
+
+On Debian, install RADV and the diagnostics utility with `sudo apt install mesa-vulkan-drivers vulkan-tools`. From the service account, verify that you can access the render node and see a hardware device such as `AMD Radeon Graphics (RADV GFX1103_R1)`. The `llvmpipe` device is a software renderer.
+
+```bash
+vulkaninfo --summary | grep -E 'deviceName|driverName'
+ls -l /dev/dri/renderD*
+```
+
+Merge these keys into your existing configuration. This selects the LiteRT `gpu` text backend for AMD. LiteRT and the system driver choose the Vulkan device on multi-GPU machines. The `device.gpu` setting and `--gpu` flag select NVIDIA CUDA devices.
+
+```yaml
+device:
+  platform: amd
+model:
+  backend: gpu
+  vision_backend: auto
+  max_tokens: 8192
+responses:
+  max_concurrent: 1
+```
+
+Start with a text test using `litert-lm run qwen4-q2 --backend=gpu --max-num-tokens=8192`. Once that works, test GPU vision separately with `model.vision_backend: gpu` and check the native delegation logs for an image request. Use `cpu` to check vision compatibility on the CPU.
+
+On a shared-memory device such as GFX1103, the reported 26.21 GiB is a Vulkan heap budget that can change with system memory availability. Inspect heaps by device when `vulkaninfo` lists several adapters. Start with an 8192-token context and one concurrent request, then increase them based on peak usage. Device enumeration verifies the Vulkan driver layer. Actual inference also depends on the LiteRT WebGPU build, supported operations, and tensor buffers. See the [Qwen4 LiteRT-LM model card](https://huggingface.co/litert-community/Qwen4-35B-A3B).
 
 ## Configuration and service management
 
@@ -30,6 +86,8 @@ To run in the foreground, use `python3 /root/qwen4/serve-qwen4.py --config /root
 | --- | --- |
 | `server.host`, `server.port` | `127.0.0.1:9379`. Use `0.0.0.0` to listen on all IPv4 interfaces. |
 | `server.verbose` | `false`. Set to `true` to see native INFO logs. |
+| `device.platform` | `nvidia`. Set to `amd` for the LiteRT GPU path. |
+| `model.backend` | `auto`. Uses `npu` for NVIDIA and `gpu` for AMD. Accepts explicit `cpu`, `gpu`, or `npu`. |
 | `device.gpu` | `1`. Accepts an `nvidia-smi` index or physical GPU UUID for CUDA. |
 | `model.id`, `model.max_tokens` | `qwen4-q2`, `131072` context tokens. |
 | `model.preload` | `true`. Loads the engine and runs a one-token text warm-up before listening. |
@@ -40,9 +98,9 @@ To run in the foreground, use `python3 /root/qwen4/serve-qwen4.py --config /root
 Restart the service after editing `config.yaml`.
 
 ```bash
-systemctl status qwen4-api.service --no-pager
-journalctl -u qwen4-api.service -f -o cat
-systemctl restart qwen4-api.service
+systemctl --user status qwen4-api.service --no-pager
+journalctl --user -u qwen4-api.service -f -o cat
+systemctl --user restart qwen4-api.service
 ```
 
 Requests above the configured concurrency limit wait. Requests that switch the model, backend, or context, and native Chat Completions or Embeddings requests, wait for active Responses conversations to finish. Each conversation has its own inference state. LiteRT controls GPU scheduling. If two long contexts or multimodal requests exceed GPU memory, set `responses.max_concurrent: 1`.
@@ -53,7 +111,7 @@ An active request is cancelled if it is still running after the disconnect grace
 
 ### Response history
 
-The default SQLite path is `/root/qwen4/data/responses.sqlite3`. Relative values of `responses.db_path` resolve from the YAML file's directory. Point it to your existing database when moving the service so saved response IDs remain usable.
+The default SQLite path is `data/responses.sqlite3` under the directory containing `config.yaml`. Relative values of `responses.db_path` resolve from the YAML file's directory. Point it to your existing database when moving the service so saved response IDs remain usable.
 
 History is bounded by `responses.max_entries` (4096) and `responses.max_mib` (256 MiB of saved payloads). The oldest entries are evicted when either limit is reached. `responses.max_entry_mib` defaults to 2 MiB and limits both the Responses request body and individual stored records. Set `store: false` to disable persistence for one request. The API can continue from response IDs whose records are still stored, including after a restart.
 
@@ -62,11 +120,10 @@ History is bounded by `responses.max_entries` (4096) and `responses.max_mib` (25
 Configure Bearer keys by name in the top-level `api-key` array. An empty or absent array disables authentication. The launcher keeps the keys in the YAML file and lists only names with `--list-keys`.
 
 ```bash
-cd /root/qwen4
 python3 serve-qwen4.py --create-key ci
 python3 serve-qwen4.py --list-keys
 python3 serve-qwen4.py --delete-key ci
-systemctl restart qwen4-api.service
+systemctl --user restart qwen4-api.service
 ```
 
 The create command prints the new key and sets the YAML permissions to `600`. The local `config.yaml` is Git-ignored. Use the API base URL printed at startup and send the generated key in `Authorization: Bearer …`.
@@ -165,9 +222,8 @@ An invalid tool schema returns HTTP 400 with `invalid_json_schema` before stream
 Install search dependencies into the LiteRT-LM environment to use hosted web search.
 
 ```bash
-cd /root/qwen4
 uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-search.txt
-systemctl restart qwen4-api.service
+systemctl --user restart qwen4-api.service
 ```
 
 `web_search.enabled` defaults to `true`. With `web_search.provider: auto`, the server tries DDGS first. DDGS does not require a key. Tavily is an optional fallback when `web_search.tavily_api_key` or `TAVILY_API_KEY` is set. Requests specifying `external_web_access: false` allow DDGS indexed search only. Search requires outbound network access, and the selected provider receives the query. The defaults are four results, two searches per request, and an eight-second provider timeout.
@@ -242,7 +298,7 @@ Install Pillow in the LiteRT-LM Python environment if it is missing.
 
 ```bash
 uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" Pillow
-systemctl restart qwen4-api.service
+systemctl --user restart qwen4-api.service
 ```
 
 Responses accepts URL and Base64 data URL images through `input_image`. Chat Completions uses the `image_url` content part. The default 2 MiB limit on a Responses request body includes Base64 expansion. The current Q2 model supports images and text.
@@ -279,14 +335,15 @@ For NVIDIA vision on a supported installation, set `model.vision_backend: npu` a
 The selected backend log reports the runtime configuration. For graph delegation and per-image Encode latency, apply [litert-vision-logging.patch](litert-vision-logging.patch) to matching LiteRT-LM source and rebuild and install `liblitert-lm.so` with the deployment's original build settings. The patch is based on `fc17a81321127fa4c75e377980af1991c6f475a2`. Keep the NVIDIA support and SDK matching the Python bindings.
 
 ```bash
-# Run in the LiteRT-LM source tree.
-git apply --check /root/qwen4/litert-vision-logging.patch
-git apply /root/qwen4/litert-vision-logging.patch
+# Run in the LiteRT-LM source tree and set the actual deployment directory.
+QWEN4_DIR="$HOME/qwen4"
+git apply --check "$QWEN4_DIR/litert-vision-logging.patch"
+git apply "$QWEN4_DIR/litert-vision-logging.patch"
 # The Linux Bazel C API target is //c:litert-lm.
 ```
 
 ```bash
-journalctl -u qwen4-api --no-pager | rg 'VisionNative|resolved backend|first chunk from generation'
+journalctl --user -u qwen4-api --no-pager | rg 'VisionNative|resolved backend|first chunk from generation'
 ```
 
 `VisionNative graph` and `VisionNative delegate` report graph placement for the encoder and any adapter. Each `VisionNative encode` line shows the wall time of one native Encode call after acquiring the executor. Run one request at a time to correlate the native lines with a response.
