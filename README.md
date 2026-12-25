@@ -16,39 +16,58 @@ unzip -n qwen4-systemd-code.zip config.yaml -d "$QWEN4_DIR"
 cd "$QWEN4_DIR"
 ```
 
-启动器需要 PyYAML，Debian 上可用 `sudo apt install python3-yaml` 安装。安装 LiteRT-LM 时，AMD 用下面的第一条命令，NVIDIA TensorRT-RTX 用第二条。在运行服务的账号下安装 API 依赖。
+### 用 uv 安装项目
+
+用运行服务的账号安装 uv。已有 uv 时可跳过安装命令。安装后重新打开终端，确认 `uv --version` 可用。[uv 官方安装说明](https://docs.astral.sh/uv/getting-started/installation/)
 
 ```bash
-# AMD
-uv tool install --upgrade litert-lm-nightly
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+进入 Git 检出目录或 ZIP 解压目录后，按硬件选择一条命令。uv 按 `uv.lock` 将 LiteRT-LM、PyYAML、JSON Schema 校验和 Pillow 安装进项目的 `.venv`。预编译的 LiteRT-LM 运行库适用于 Linux x86-64 和 AArch64，下例使用 Python 3.11。NVIDIA TensorRT-RTX 的 `nvidia` 扩展用于 Linux x86-64，首次安装时 SDK 还会从 Google Cloud Storage 获取 NVIDIA 插件。
+
+```bash
+# AMD 或 CPU
+uv sync --locked --python 3.11
+
 # NVIDIA TensorRT-RTX
-uv tool install --upgrade litert-lm-nightly --with ai-edge-litert-sdk-nvidia-nightly
+uv sync --locked --python 3.11 --extra nvidia
 ```
 
+如果需要网页搜索，在所选命令末尾加 `--extra search`。例如 NVIDIA 同时使用网页搜索时传入 `--extra nvidia --extra search`。后续同步时保留自己使用的扩展。使用已有配置迁移到 uv 环境时，将 `server.litert_lm` 设为 `litert-lm`，让启动器找到项目环境里的 CLI。
+
 ```bash
-uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-api.txt
+test -f config.yaml || cp config.example.yaml config.yaml
+uv run --no-sync python serve-qwen4.py
 ```
+
+`--no-sync` 使用已经同步的环境。更新项目文件后，在部署目录重新执行原先的 `uv sync --locked` 命令及其扩展参数，再重启服务。如果要主动更新锁定的依赖，执行 `uv lock --upgrade` 后重新同步。
+
+此前通过 `uv tool` 或独立虚拟环境安装的服务仍可使用原启动方式。工具环境可继续用 `uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-api.txt` 安装 API 依赖，启动器所用的 Python 需要 PyYAML。
 
 首次启动时，如果 `qwen4-q2`、`qwen4-q3` 或 `qwen4-q4` 尚未导入，启动器会从 ModelScope（魔搭）下载所选模型。Q2 约 20.5 GiB。下载时每隔约 5 秒记录进度、已下载量、速度和预计剩余时间。前台终端和 `journalctl --user -u qwen4-api.service -f -o cat` 都能查看。
 
 中断后重新运行同一条启动命令即可续传。未完成的数据保存在模型目录的隐藏 `.part` 文件中，下载完成并通过 SHA-256 校验后，才会写入正式模型路径并继续启动 API。两处下载源的同一版本文件可以共用续传数据。
 
-已导入同名模型时直接复用本地文件。用 `model.download_source: huggingface` 可切换到 Hugging Face，设为 `disabled` 可用于离线部署。自定义模型 ID 通过 `litert-lm import /path/to/model.litertlm my-model` 提前导入。
+已导入同名模型时直接复用本地文件。用 `model.download_source: huggingface` 可切换到 Hugging Face，设为 `disabled` 可用于离线部署。自定义模型 ID 通过 `uv run --no-sync litert-lm import /path/to/model.litertlm my-model` 提前导入。
 
-使用独立虚拟环境时，将 `server.litert_lm` 指向该环境里的 CLI 绝对路径，并把安装命令里的 `--python` 换成该环境的 Python。默认模型目录为运行账号的 `~/.litert-lm/models`。已有共享模型目录时，可设置 `LITERT_LM_DIR` 指向包含 `models/` 的目录，并给运行账号读取权限。用户服务需要在 systemd drop-in 中设置同一个环境变量。
+使用自建虚拟环境时，可将 `server.litert_lm` 指向该环境里的 CLI 绝对路径。默认模型目录为运行账号的 `~/.litert-lm/models`。已有共享模型目录时，可设置 `LITERT_LM_DIR` 指向包含 `models/` 的目录，并给运行账号读取权限。用户服务需要在 systemd drop-in 中设置同一个环境变量。
 
-配置好 `config.yaml` 后，可在部署目录运行 `python3 serve-qwen4.py` 进行前台测试。使用 systemd 时，先退出前台进程。如果正在迁移旧的系统级服务，先用 `sudo systemctl disable --now qwen4-api.service` 停用旧服务，并迁移仍需保留的配置或历史。
+### 用 systemd 运行
+
+启动服务前先退出前台进程。如果正在迁移旧的系统级服务，先用 `sudo systemctl disable --now qwen4-api.service` 停用旧服务，并迁移仍需保留的配置或历史。
 
 ```bash
 install -Dm0644 qwen4-api.service "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/qwen4-api.service"
 systemctl --user daemon-reload
 ```
 
-用户单元默认从 `%h/qwen4` 启动。如果部署在其他目录，先运行 `systemctl --user edit qwen4-api.service`，在 drop-in 中将 `WorkingDirectory` 改成实际的绝对路径，再启动服务。
+用 uv 部署时，运行 `systemctl --user edit qwen4-api.service`，将启动命令设为下面的内容。用户单元默认从 `%h/qwen4` 启动。如果部署在其他目录，另加一行 `WorkingDirectory=/srv/qwen4`，并改成实际绝对路径。
 
 ```ini
 [Service]
-WorkingDirectory=/srv/qwen4
+ExecStart=
+ExecStart=/usr/bin/env uv run --no-sync python -u serve-qwen4.py
 ```
 
 ```bash
@@ -86,7 +105,7 @@ responses:
 
 `model.backend: auto` 在 NVIDIA 上选择 `npu`，在 AMD 上选择 `gpu`，在 CPU 上选择 `cpu`。也可以显式填写 `cpu`、`gpu` 或 `npu`。
 
-可先用 `litert-lm run qwen4-q2 --backend=gpu --max-num-tokens=8192` 测试文本推理。文本能跑通后，用 `model.vision_backend: gpu` 单独测试 GPU 视觉编码，并检查带图请求的原生委派日志。显式选择 `cpu` 可验证视觉兼容性。
+可先用 `uv run --no-sync litert-lm run qwen4-q2 --backend=gpu --max-num-tokens=8192` 测试文本推理。文本能跑通后，用 `model.vision_backend: gpu` 单独测试 GPU 视觉编码，并检查带图请求的原生委派日志。显式选择 `cpu` 可验证视觉兼容性。
 
 在 GFX1103 一类共享内存设备上，示例中的 26.21 GiB 是 Vulkan 报告的堆预算，会随可用系统内存变化。带多个设备的 `vulkaninfo` 输出要按设备检查各自的内存堆。先用 8192 token 上下文和单并发测试，再按实际峰值逐步提高。RADV 能枚举设备只验证了 Vulkan 驱动这一层，LiteRT 的 WebGPU 构建、算子和缓冲区兼容性还需通过推理验证。参见 [Qwen4 的 LiteRT-LM 模型卡](https://huggingface.co/litert-community/Qwen4-35B-A3B)。
 
@@ -208,14 +227,14 @@ Responses 流式请求在刷新 `data: [DONE]` 后停止心跳并立即结束 HT
 
 搜索在服务器执行。Codex 发来 `web_search` 后，服务把搜索摘要交回同一轮模型对话，并返回 `web_search_call` 输出项和对应的 SSE 事件。来源 URL 位于 `action.sources`，模型会收到引用来源的提示。实际搜索耗时见 `performance.phases_ms.web_search_ms`。
 
-在部署目录把搜索依赖装到 LiteRT-LM 使用的 Python，再重启服务。
+使用 uv 项目环境时，在部署目录执行 `uv sync --locked --extra search`，NVIDIA 部署同时传入 `--extra nvidia`，然后重启服务。使用旧的 uv 工具环境时，可执行下面的命令。
 
 ```bash
 uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-search.txt
 systemctl --user restart qwen4-api
 ```
 
-使用离线虚拟环境时，把 `--python` 的值换为 `该环境的 Python 路径`。搜索服务需要出站网络。
+自建虚拟环境可将 `--python` 的值替换为该环境的 Python 路径。搜索服务需要出站网络。
 
 原有 `config.yaml` 可以直接使用以下默认值，也可以加入这段配置。
 
@@ -244,10 +263,10 @@ api-key:
 进入安装目录运行以下命令生成实际密钥。命令会将密钥写入 YAML，并输出给调用者。已有同名密钥时会报错。配置文件包含明文密钥，生成命令将文件权限设为 `600`。如果手动编辑 YAML，也应执行 `chmod 600 config.yaml`。
 
 ```bash
-python3 serve-qwen4.py --create-key ci
-python3 serve-qwen4.py --create-key user1
-python3 serve-qwen4.py --list-keys
-python3 serve-qwen4.py --delete-key user1
+uv run --no-sync python serve-qwen4.py --create-key ci
+uv run --no-sync python serve-qwen4.py --create-key user1
+uv run --no-sync python serve-qwen4.py --list-keys
+uv run --no-sync python serve-qwen4.py --delete-key user1
 systemctl --user restart qwen4-api.service
 ```
 
@@ -339,14 +358,14 @@ pi -p --no-session --model litert/qwen4 --thinking low '只回复 OK。'
 
 ## 图片输入
 
-图片请求需要 LiteRT-LM 的 Python 环境里已有 Pillow。已安装时可跳过这一步。通过 `uv tool` 安装的 LiteRT-LM 可这样安装：
+uv 项目环境已包含图片请求所需的 Pillow。若使用旧的 uv 工具环境且还缺 Pillow，可执行：
 
 ```bash
 uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" Pillow
 systemctl --user restart qwen4-api.service
 ```
 
-如果使用离线虚拟环境，把 `--python` 后的路径改成 `该环境的 Python 路径`。离线安装时可以用自行准备的本地 Pillow wheel。
+自建虚拟环境可将 `--python` 的值替换为该环境的 Python 路径，也可使用本地 Pillow wheel。
 
 当前 Qwen4 Q2 支持图片理解。`/v1/responses` 的用户消息可以同时包含 `input_text` 和 `input_image`：
 

@@ -16,39 +16,58 @@ unzip -n qwen4-systemd-code.zip config.yaml -d "$QWEN4_DIR"
 cd "$QWEN4_DIR"
 ```
 
-The launcher needs PyYAML. On Debian, install it with `sudo apt install python3-yaml`. Use the first LiteRT-LM install command for AMD or the second for NVIDIA TensorRT-RTX. Install the API dependencies under the service account.
+### Install the project with uv
+
+Install uv under the account that will run the service. If uv is already installed, skip this command. Reopen your terminal and confirm that `uv --version` works. [Official uv installation guide](https://docs.astral.sh/uv/getting-started/installation/)
 
 ```bash
-# AMD
-uv tool install --upgrade litert-lm-nightly
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+From the Git checkout or the extracted ZIP directory, choose the command for your hardware. uv uses `uv.lock` to install LiteRT-LM, PyYAML, JSON Schema validation, and Pillow into the project's `.venv`. The prebuilt LiteRT-LM runtime supports Linux x86-64 and AArch64, and these examples use Python 3.11. The `nvidia` extra enables NVIDIA TensorRT-RTX on Linux x86-64. The SDK fetches the NVIDIA plugin from Google Cloud Storage on first install.
+
+```bash
+# AMD or CPU
+uv sync --locked --python 3.11
+
 # NVIDIA TensorRT-RTX
-uv tool install --upgrade litert-lm-nightly --with ai-edge-litert-sdk-nvidia-nightly
+uv sync --locked --python 3.11 --extra nvidia
 ```
 
+For web search, append `--extra search` to the command you selected. For example, pass `--extra nvidia --extra search` to use both on NVIDIA. Keep your selected extras when syncing again. When migrating an existing configuration to the uv environment, set `server.litert_lm` to `litert-lm` so the launcher finds the project's CLI.
+
 ```bash
-uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-api.txt
+test -f config.yaml || cp config.example.yaml config.yaml
+uv run --no-sync python serve-qwen4.py
 ```
+
+`--no-sync` runs with the environment you already synced. After updating the project files, rerun your original `uv sync --locked` command with its extras in the deployment directory and restart the service. To update the locked dependencies yourself, run `uv lock --upgrade` and sync again.
+
+Existing `uv tool` and separate virtual environment deployments can keep their launch commands. For a tool environment, install the API dependencies with `uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-api.txt`. The Python running the launcher needs PyYAML.
 
 On first startup, if the selected built-in model (`qwen4-q2`, `qwen4-q3`, or `qwen4-q4`) is missing, the launcher downloads it from ModelScope. The Q2 download is about 20.5 GiB. The foreground terminal and `journalctl --user -u qwen4-api.service -f -o cat` show progress, bytes downloaded, transfer speed, and estimated time remaining about every five seconds.
 
 Restart the launcher after an interruption to resume the download. The partial data stays in a hidden `.part` file in the model directory. After download and SHA-256 verification, the launcher installs the file at the model path and continues API startup. Both sources can resume the same model revision.
 
-Existing models are reused. Set `model.download_source` to `huggingface` to use Hugging Face or to `disabled` for offline deployment. Import custom model IDs ahead of time with `litert-lm import /path/to/model.litertlm my-model`.
+Existing models are reused. Set `model.download_source` to `huggingface` to use Hugging Face or to `disabled` for offline deployment. Import custom model IDs ahead of time with `uv run --no-sync litert-lm import /path/to/model.litertlm my-model`.
 
-For a separate virtual environment, set `server.litert_lm` to the absolute path of its CLI and use its Python for `--python`. Models default to `~/.litert-lm/models` for the service account. To use shared models, set `LITERT_LM_DIR` to the directory containing `models/` and grant the service account read access. Set the same environment variable in the systemd drop-in when running as a user service.
+For a manually managed virtual environment, you can set `server.litert_lm` to the absolute path of its CLI. Models default to `~/.litert-lm/models` for the service account. To use shared models, set `LITERT_LM_DIR` to the directory containing `models/` and grant the service account read access. Set the same environment variable in the systemd drop-in when running as a user service.
 
-After editing `config.yaml`, run `python3 serve-qwen4.py` from the deployment directory for a foreground test. Stop that process before starting systemd. When migrating from the old system service, disable it with `sudo systemctl disable --now qwen4-api.service` and migrate any configuration or history you still need.
+### Run with systemd
+
+Stop the foreground process before starting the service. When migrating from the old system service, disable it with `sudo systemctl disable --now qwen4-api.service` and migrate any configuration or history you still need.
 
 ```bash
 install -Dm0644 qwen4-api.service "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/qwen4-api.service"
 systemctl --user daemon-reload
 ```
 
-The user unit starts in `%h/qwen4` by default. For a different deployment directory, run `systemctl --user edit qwen4-api.service` and set `WorkingDirectory` to its absolute path before starting the service.
+For a uv deployment, run `systemctl --user edit qwen4-api.service` and set the start command as shown below. The user unit starts in `%h/qwen4` by default. For a different deployment directory, add `WorkingDirectory=/srv/qwen4` with your actual absolute path.
 
 ```ini
 [Service]
-WorkingDirectory=/srv/qwen4
+ExecStart=
+ExecStart=/usr/bin/env uv run --no-sync python -u serve-qwen4.py
 ```
 
 ```bash
@@ -82,7 +101,7 @@ responses:
 
 Automatic platform detection tries `nvidia-smi` first, then checks Linux DRM render devices for AMD's vendor ID. If neither is detected, the default backend is CPU. On a machine with both vendors, use `device.platform: amd` or `--platform amd` to select AMD. If `device.gpu` is omitted, the launcher prefers NVIDIA index 1 and otherwise uses the first enumerated NVIDIA GPU.
 
-Start with a text test using `litert-lm run qwen4-q2 --backend=gpu --max-num-tokens=8192`. Once that works, test GPU vision separately with `model.vision_backend: gpu` and check the native delegation logs for an image request. Use `cpu` to check vision compatibility on the CPU.
+Start with a text test using `uv run --no-sync litert-lm run qwen4-q2 --backend=gpu --max-num-tokens=8192`. Once that works, test GPU vision separately with `model.vision_backend: gpu` and check the native delegation logs for an image request. Use `cpu` to check vision compatibility on the CPU.
 
 On a shared-memory device such as GFX1103, the reported 26.21 GiB is a Vulkan heap budget that can change with system memory availability. Inspect heaps by device when `vulkaninfo` lists several adapters. Start with an 8192-token context and one concurrent request, then increase them based on peak usage. Device enumeration verifies the Vulkan driver layer. Actual inference also depends on the LiteRT WebGPU build, supported operations, and tensor buffers. See the [Qwen4 LiteRT-LM model card](https://huggingface.co/litert-community/Qwen4-35B-A3B).
 
@@ -140,9 +159,9 @@ History is bounded by `responses.max_entries` (4096) and `responses.max_mib` (25
 Configure Bearer keys by name in the top-level `api-key` array. An empty or absent array disables authentication. The launcher keeps the keys in the YAML file and lists only names with `--list-keys`.
 
 ```bash
-python3 serve-qwen4.py --create-key ci
-python3 serve-qwen4.py --list-keys
-python3 serve-qwen4.py --delete-key ci
+uv run --no-sync python serve-qwen4.py --create-key ci
+uv run --no-sync python serve-qwen4.py --list-keys
+uv run --no-sync python serve-qwen4.py --delete-key ci
 systemctl --user restart qwen4-api.service
 ```
 
@@ -239,7 +258,7 @@ An invalid tool schema returns HTTP 400 with `invalid_json_schema` before stream
 
 ### Web search
 
-Install search dependencies into the LiteRT-LM environment to use hosted web search.
+For a uv project deployment, run `uv sync --locked --extra search` from the deployment directory, keep `--extra nvidia` if you use TensorRT-RTX, and restart the service. For an existing uv tool deployment, use the command below.
 
 ```bash
 uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-search.txt
@@ -314,7 +333,7 @@ Match `model_context_window` in Codex or `contextWindow` in Pi to `model.max_tok
 
 ## Image input
 
-Install Pillow in the LiteRT-LM Python environment if it is missing.
+The uv project environment already includes Pillow. For an existing uv tool environment that lacks Pillow, install it with:
 
 ```bash
 uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" Pillow
