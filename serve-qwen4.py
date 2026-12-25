@@ -31,12 +31,19 @@ SERVER_READY = "Starting OpenAI-compatible API server"
 COLORS = {"INFO": "36", "OK": "32", "WARN": "33", "ERROR": "31", "HTTP": "35", "INFER": "36",
           "LiteRT": "90"}
 MODEL_IDS = {"q2": "qwen4-q2", "q3": "qwen4-q3", "q4": "qwen4-q4"}
+MODEL_REPO = "litert-community/Qwen4-35B-A3B"
+MODEL_FILES = {
+    "qwen4-q2": "qwen4-35b-a3b-q2.litertlm",
+    "qwen4-q3": "qwen4-35b-a3b-q3.litertlm",
+    "qwen4-q4": "qwen4-35b-a3b.litertlm",
+}
 DEFAULTS = {
-    "platform": "nvidia",
-    "gpu": "1",
+    "platform": "auto",
+    "gpu": "",
     "host": "127.0.0.1",
     "port": 9379,
     "model": "qwen4-q2",
+    "download_source": "modelscope",
     "max_tokens": 131072,
     "preload": True,
     "backend": "auto",
@@ -53,7 +60,7 @@ DEFAULTS = {
 CONFIG_GROUPS = {
     "server": {"host", "port", "litert_lm", "verbose"},
     "device": {"platform", "gpu"},
-    "model": {"id", "max_tokens", "preload", "backend", "vision_backend"},
+    "model": {"id", "download_source", "max_tokens", "preload", "backend", "vision_backend"},
     "responses": {"db_path", "max_entries", "max_mib", "max_entry_mib",
                   "max_concurrent", "disconnect_grace_seconds"},
 }
@@ -276,6 +283,8 @@ def parse_args():
     key_commands.add_argument("--list-keys", action="store_true", help="list configured API key names")
     key_commands.add_argument("--delete-key", metavar="NAME", help="delete a named API key from YAML")
     parser.add_argument("--gpu", help="nvidia-smi index or GPU UUID")
+    parser.add_argument("--platform", choices=("auto", "nvidia", "amd", "cpu"),
+                        help="GPU platform (default: auto)")
     parser.add_argument("--host")
     parser.add_argument("--port", type=int)
     parser.add_argument("--model", help="imported model ID")
@@ -339,10 +348,12 @@ def parse_args():
         parser.error("--port must be between 1 and 65535")
     if args.max_tokens < 1:
         parser.error("--max-tokens must be positive")
-    if args.platform not in {"nvidia", "amd"}:
-        parser.error("device.platform must be nvidia or amd")
+    if args.platform not in {"auto", "nvidia", "amd", "cpu"}:
+        parser.error("device.platform must be auto, nvidia, amd, or cpu")
     if args.backend not in {"auto", "cpu", "gpu", "npu"}:
         parser.error("model.backend must be auto, cpu, gpu, or npu")
+    if args.download_source not in {"modelscope", "huggingface", "disabled"}:
+        parser.error("model.download_source must be modelscope, huggingface, or disabled")
     if args.vision_backend not in {"auto", "cpu", "gpu", "npu"}:
         parser.error("model.vision_backend must be auto, cpu, gpu, or npu")
     if args.max_entries < 1 or not 1 <= args.max_entry_mib <= args.max_mib:
@@ -434,17 +445,89 @@ def run_server_child(command, env, verbose):
     return status, status != 0 and not (ready or stopping) and vision_error and delegate_error
 
 
-def bind_nvidia_gpu(selector, env):
+def nvidia_gpus(selector=""):
+    device_args = ["-i", selector] if selector else []
     gpu = subprocess.run(
-        ["nvidia-smi", "-i", selector, "--query-gpu=uuid,name,memory.free",
+        ["nvidia-smi", *device_args, "--query-gpu=index,uuid,name,memory.free",
          "--format=csv,noheader,nounits"],
         check=True, capture_output=True, text=True, timeout=15,
     )
-    uuid, name, free_mib = (field.strip() for field in gpu.stdout.strip().split(",", 2))
-    if not uuid.startswith("GPU-") or not free_mib.isdecimal():
-        raise ValueError(f"无法解析 GPU 信息 {gpu.stdout.strip()}")
+    devices = []
+    for line in gpu.stdout.strip().splitlines():
+        fields = [field.strip() for field in line.split(",", 3)]
+        if (len(fields) != 4 or not fields[0].isdecimal()
+                or not fields[1].startswith("GPU-") or not fields[3].isdecimal()):
+            raise ValueError(f"无法解析 NVIDIA GPU 信息 {line}")
+        devices.append(tuple(fields))
+    return devices
+
+
+def has_amd_gpu():
+    for node in Path("/sys/class/drm").glob("renderD*"):
+        try:
+            if (node / "device/vendor").read_text().strip().lower() == "0x1002":
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def bind_nvidia_gpu(devices, env):
+    if not devices:
+        raise ValueError("nvidia-smi 未返回可用的 NVIDIA GPU。")
+    index, uuid, name, free_mib = next((gpu for gpu in devices if gpu[0] == "1"), devices[0])
     env["CUDA_VISIBLE_DEVICES"] = uuid
-    log("INFO", f"GPU {selector} · {name} · 空闲 {free_mib} MiB · {uuid}")
+    log("INFO", f"GPU {index} · {name} · 空闲 {free_mib} MiB · {uuid}")
+
+
+def configure_device(args, env):
+    platform = args.platform
+    devices = []
+    if platform == "auto":
+        if shutil.which("nvidia-smi"):
+            try:
+                devices = nvidia_gpus()
+            except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                log("WARN", f"NVIDIA GPU 自动探测失败 · {error}")
+        if devices:
+            platform = "nvidia"
+        else:
+            platform = "amd" if has_amd_gpu() else "cpu"
+        log("INFO", f"设备自动识别 · {platform}")
+    if platform == "nvidia":
+        bind_nvidia_gpu(nvidia_gpus(args.gpu) if args.gpu or not devices else devices, env)
+    elif platform == "amd":
+        log("INFO", "AMD · GPU 设备由 LiteRT 和系统驱动选择")
+    return platform
+
+
+def ensure_model(executable, model_id, source):
+    root = Path(os.environ.get("LITERT_LM_DIR") or Path.home() / ".litert-lm")
+    models = root / "models"
+    model_path = models / model_id / "model.litertlm"
+    if model_path.is_file():
+        return
+    filename = MODEL_FILES.get(model_id)
+    if source == "disabled" or filename is None:
+        raise ValueError(f"找不到已导入的模型 {model_path}，请先用 litert-lm import 导入。")
+
+    models.mkdir(parents=True, exist_ok=True)
+    with (models / f".{model_id}.import.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if model_path.is_file():
+            return
+        if source == "modelscope":
+            url = f"https://modelscope.cn/models/{MODEL_REPO}/resolve/master/{filename}"
+            import_args = [url, model_id]
+        else:
+            import_args = ["--from-huggingface-repo", MODEL_REPO, filename, model_id]
+        log("INFO", f"模型 {model_id} 未导入 · 从 {source} 下载 · {model_path}")
+        try:
+            subprocess.run([executable, "import", *import_args], check=True)
+        except subprocess.CalledProcessError as error:
+            raise ValueError(f"通过 {source} 导入模型 {model_id} 失败，退出码 {error.returncode}。") from error
+        if not model_path.is_file():
+            raise ValueError(f"导入结束，但找不到模型文件 {model_path}。")
 
 
 def main():
@@ -454,20 +537,13 @@ def main():
     if not executable:
         log("ERROR", "找不到 litert-lm，请用 --litert-lm 指定 CLI 路径。")
         return 1
-    model_root = Path(os.environ.get("LITERT_LM_DIR") or Path.home() / ".litert-lm")
-    model_path = model_root / "models" / args.model / "model.litertlm"
-    if not model_path.is_file():
-        log("ERROR", f"找不到已导入的模型 {model_path}")
-        return 1
+    ensure_model(executable, args.model, args.download_source)
 
     env = dict(os.environ, PYTHONUNBUFFERED="1", QWEN4_API_KEYS_JSON="")
-    if args.platform == "nvidia":
-        bind_nvidia_gpu(args.gpu, env)
-    else:
-        log("INFO", "AMD · GPU 设备由 LiteRT 和系统驱动选择")
+    platform = configure_device(args, env)
     backend = args.backend
     if backend == "auto":
-        backend = "npu" if args.platform == "nvidia" else "gpu"
+        backend = {"nvidia": "npu", "amd": "gpu", "cpu": "cpu"}[platform]
     log("INFO", f"模型 {args.model} · 后端 {backend} · 上下文 {args.max_tokens:,}")
     log("INFO", f"视觉后端 · {args.vision_backend}")
     log("INFO", f"SQLite 历史 {args.db_path} · {args.max_entries:,} 条 / {args.max_mib} MiB"

@@ -16,7 +16,7 @@ unzip -n qwen4-systemd-code.zip config.yaml -d "$QWEN4_DIR"
 cd "$QWEN4_DIR"
 ```
 
-The launcher needs PyYAML. On Debian, install it with `sudo apt install python3-yaml`. Use the first LiteRT-LM install command for AMD or the second for NVIDIA TensorRT-RTX. Install the API dependencies and import the model from the same account. Skip the import if you already have the model under that ID.
+The launcher needs PyYAML. On Debian, install it with `sudo apt install python3-yaml`. Use the first LiteRT-LM install command for AMD or the second for NVIDIA TensorRT-RTX. Install the API dependencies under the service account.
 
 ```bash
 # AMD
@@ -27,9 +27,9 @@ uv tool install --upgrade litert-lm-nightly --with ai-edge-litert-sdk-nvidia-nig
 
 ```bash
 uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-api.txt
-litert-lm import --from-huggingface-repo=litert-community/Qwen4-35B-A3B \
-  qwen4-35b-a3b-q2.litertlm qwen4-q2
 ```
+
+On first startup, if the selected built-in model (`qwen4-q2`, `qwen4-q3`, or `qwen4-q4`) is missing, the launcher calls `litert-lm import` to download it from ModelScope. The Q2 download is about 20.5 GiB and the API starts listening after the import. Existing models are reused. Set `model.download_source` to `huggingface` to use Hugging Face or to `disabled` for offline deployment. Import custom model IDs ahead of time with `litert-lm import /path/to/model.litertlm my-model`.
 
 For a separate virtual environment, set `server.litert_lm` to the absolute path of its CLI and use its Python for `--python`. Models default to `~/.litert-lm/models` for the service account. To use shared models, set `LITERT_LM_DIR` to the directory containing `models/` and grant the service account read access. Set the same environment variable in the systemd drop-in when running as a user service.
 
@@ -76,6 +76,8 @@ responses:
   max_concurrent: 1
 ```
 
+Automatic platform detection tries `nvidia-smi` first, then checks Linux DRM render devices for AMD's vendor ID. If neither is detected, the default backend is CPU. On a machine with both vendors, use `device.platform: amd` or `--platform amd` to select AMD. If `device.gpu` is omitted, the launcher prefers NVIDIA index 1 and otherwise uses the first enumerated NVIDIA GPU.
+
 Start with a text test using `litert-lm run qwen4-q2 --backend=gpu --max-num-tokens=8192`. Once that works, test GPU vision separately with `model.vision_backend: gpu` and check the native delegation logs for an image request. Use `cpu` to check vision compatibility on the CPU.
 
 On a shared-memory device such as GFX1103, the reported 26.21 GiB is a Vulkan heap budget that can change with system memory availability. Inspect heaps by device when `vulkaninfo` lists several adapters. Start with an 8192-token context and one concurrent request, then increase them based on peak usage. Device enumeration verifies the Vulkan driver layer. Actual inference also depends on the LiteRT WebGPU build, supported operations, and tensor buffers. See the [Qwen4 LiteRT-LM model card](https://huggingface.co/litert-community/Qwen4-35B-A3B).
@@ -86,9 +88,10 @@ On a shared-memory device such as GFX1103, the reported 26.21 GiB is a Vulkan he
 | --- | --- |
 | `server.host`, `server.port` | `127.0.0.1:9379`. Use `0.0.0.0` to listen on all IPv4 interfaces. |
 | `server.verbose` | `false`. Set to `true` to see native INFO logs. |
-| `device.platform` | `nvidia`. Set to `amd` for the LiteRT GPU path. |
-| `model.backend` | `auto`. Uses `npu` for NVIDIA and `gpu` for AMD. Accepts explicit `cpu`, `gpu`, or `npu`. |
-| `device.gpu` | `1`. Accepts an `nvidia-smi` index or physical GPU UUID for CUDA. |
+| `device.platform` | `auto`. Accepts explicit `nvidia`, `amd`, or `cpu`. |
+| `model.backend` | `auto`. Uses `npu` for NVIDIA, `gpu` for AMD, and `cpu` otherwise. Accepts explicit `cpu`, `gpu`, or `npu`. |
+| `model.download_source` | `modelscope`. Also accepts `huggingface` or `disabled`. |
+| `device.gpu` | Optional `nvidia-smi` index or physical GPU UUID. |
 | `model.id`, `model.max_tokens` | `qwen4-q2`, `131072` context tokens. |
 | `model.preload` | `true`. Loads the engine and runs a one-token text warm-up before listening. |
 | `model.vision_backend` | `auto`. See [Vision backends](#vision-backends). |

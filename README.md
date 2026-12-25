@@ -16,7 +16,7 @@ unzip -n qwen4-systemd-code.zip config.yaml -d "$QWEN4_DIR"
 cd "$QWEN4_DIR"
 ```
 
-启动器需要 PyYAML，Debian 上可用 `sudo apt install python3-yaml` 安装。安装 LiteRT-LM 时，AMD 用下面的第一条命令，NVIDIA TensorRT-RTX 用第二条。在同一账号下安装 API 依赖并导入模型。已导入同名模型时可跳过导入。
+启动器需要 PyYAML，Debian 上可用 `sudo apt install python3-yaml` 安装。安装 LiteRT-LM 时，AMD 用下面的第一条命令，NVIDIA TensorRT-RTX 用第二条。在运行服务的账号下安装 API 依赖。
 
 ```bash
 # AMD
@@ -27,9 +27,9 @@ uv tool install --upgrade litert-lm-nightly --with ai-edge-litert-sdk-nvidia-nig
 
 ```bash
 uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-api.txt
-litert-lm import --from-huggingface-repo=litert-community/Qwen4-35B-A3B \
-  qwen4-35b-a3b-q2.litertlm qwen4-q2
 ```
+
+首次启动时，如果 `qwen4-q2`、`qwen4-q3` 或 `qwen4-q4` 尚未导入，启动器会调用 `litert-lm import` 从 ModelScope（魔搭）下载所选模型。Q2 约 20.5 GiB，下载完成前 API 不会开始监听。已导入同名模型时直接复用本地文件。用 `model.download_source: huggingface` 可切换到 Hugging Face，设为 `disabled` 可用于离线部署。自定义模型 ID 通过 `litert-lm import /path/to/model.litertlm my-model` 提前导入。
 
 使用独立虚拟环境时，将 `server.litert_lm` 指向该环境里的 CLI 绝对路径，并把安装命令里的 `--python` 换成该环境的 Python。默认模型目录为运行账号的 `~/.litert-lm/models`。已有共享模型目录时，可设置 `LITERT_LM_DIR` 指向包含 `models/` 的目录，并给运行账号读取权限。用户服务需要在 systemd drop-in 中设置同一个环境变量。
 
@@ -78,7 +78,9 @@ responses:
   max_concurrent: 1
 ```
 
-`device.platform` 默认是 `nvidia`。`model.backend` 默认是 `auto`，在 NVIDIA 上选择 `npu`，在 AMD 上选择 `gpu`。也可以显式填写 `cpu`、`gpu` 或 `npu`。
+`device.platform: auto` 会先查询 `nvidia-smi`，再检查 Linux 上 DRM 渲染设备的 AMD 厂商 ID。检测不到这两类 GPU 时选择 CPU。混合显卡机器默认优先 NVIDIA，可用 `device.platform: amd` 或 `--platform amd` 指定 AMD。NVIDIA 未指定 `device.gpu` 时优先选编号 1，找不到该编号时使用检测到的第一张卡。
+
+`model.backend: auto` 在 NVIDIA 上选择 `npu`，在 AMD 上选择 `gpu`，在 CPU 上选择 `cpu`。也可以显式填写 `cpu`、`gpu` 或 `npu`。
 
 可先用 `litert-lm run qwen4-q2 --backend=gpu --max-num-tokens=8192` 测试文本推理。文本能跑通后，用 `model.vision_backend: gpu` 单独测试 GPU 视觉编码，并检查带图请求的原生委派日志。显式选择 `cpu` 可验证视觉兼容性。
 

@@ -18,14 +18,17 @@ web_search:
   timeout_seconds: 8
 
 device:
-  # nvidia（默认）或 amd。
-  platform: nvidia
+  # auto 依次检查 NVIDIA、AMD，均未检测到时使用 CPU。
+  platform: auto
   # 仅用于 NVIDIA，填写 nvidia-smi 中的编号或物理 GPU UUID。
-  gpu: 1
+  # 留空优先选 GPU 1（兼容旧默认），只有一张卡时自动选该卡。
+  # gpu: 0
 
 model:
   id: qwen4-q2
-  # 文本后端。auto 在 NVIDIA 上使用 npu，在 AMD 上使用 gpu。
+  # 缺少内置 Q2/Q3/Q4 模型时自动导入。可设为 huggingface 或 disabled。
+  download_source: modelscope
+  # 文本后端。auto 在 NVIDIA 上使用 npu，AMD 使用 gpu，CPU 使用 cpu。
   backend: auto
   max_tokens: 131072
   # auto 使用模型默认值。cpu、gpu（LiteRT GPU 委派）或 npu（NVIDIA 上为 TensorRT-RTX）。
