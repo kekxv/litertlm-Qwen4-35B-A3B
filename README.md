@@ -29,7 +29,11 @@ uv tool install --upgrade litert-lm-nightly --with ai-edge-litert-sdk-nvidia-nig
 uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-api.txt
 ```
 
-首次启动时，如果 `qwen4-q2`、`qwen4-q3` 或 `qwen4-q4` 尚未导入，启动器会调用 `litert-lm import` 从 ModelScope（魔搭）下载所选模型。Q2 约 20.5 GiB，下载完成前 API 不会开始监听。已导入同名模型时直接复用本地文件。用 `model.download_source: huggingface` 可切换到 Hugging Face，设为 `disabled` 可用于离线部署。自定义模型 ID 通过 `litert-lm import /path/to/model.litertlm my-model` 提前导入。
+首次启动时，如果 `qwen4-q2`、`qwen4-q3` 或 `qwen4-q4` 尚未导入，启动器会从 ModelScope（魔搭）下载所选模型。Q2 约 20.5 GiB。下载时每隔约 5 秒记录进度、已下载量、速度和预计剩余时间。前台终端和 `journalctl --user -u qwen4-api.service -f -o cat` 都能查看。
+
+中断后重新运行同一条启动命令即可续传。未完成的数据保存在模型目录的隐藏 `.part` 文件中，下载完成并通过 SHA-256 校验后，才会写入正式模型路径并继续启动 API。两处下载源的同一版本文件可以共用续传数据。
+
+已导入同名模型时直接复用本地文件。用 `model.download_source: huggingface` 可切换到 Hugging Face，设为 `disabled` 可用于离线部署。自定义模型 ID 通过 `litert-lm import /path/to/model.litertlm my-model` 提前导入。
 
 使用独立虚拟环境时，将 `server.litert_lm` 指向该环境里的 CLI 绝对路径，并把安装命令里的 `--python` 换成该环境的 Python。默认模型目录为运行账号的 `~/.litert-lm/models`。已有共享模型目录时，可设置 `LITERT_LM_DIR` 指向包含 `models/` 的目录，并给运行账号读取权限。用户服务需要在 systemd drop-in 中设置同一个环境变量。
 

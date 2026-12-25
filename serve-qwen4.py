@@ -5,6 +5,8 @@ import argparse
 from dataclasses import asdict
 from datetime import datetime
 import fcntl
+import hashlib
+from http.client import HTTPException
 from ipaddress import IPv4Address
 import json
 import os
@@ -18,6 +20,8 @@ import subprocess
 import sys
 import tempfile
 from textwrap import indent
+from time import monotonic
+from urllib.request import Request, urlopen
 
 from qwen4_web_search import WebSearchSettings
 
@@ -32,10 +36,18 @@ COLORS = {"INFO": "36", "OK": "32", "WARN": "33", "ERROR": "31", "HTTP": "35", "
           "LiteRT": "90"}
 MODEL_IDS = {"q2": "qwen4-q2", "q3": "qwen4-q3", "q4": "qwen4-q4"}
 MODEL_REPO = "litert-community/Qwen4-35B-A3B"
+MODEL_SOURCES = {
+    "modelscope": f"https://modelscope.cn/models/{MODEL_REPO}/resolve/c1ef526bfac99396045b36cdf39bd04f82854e51",
+    "huggingface": f"https://huggingface.co/{MODEL_REPO}/resolve/ea07e48a981f3ae0cc70a1e9117094fe9583276a",
+}
+# Both repository revisions publish the same byte lengths and SHA-256 hashes.
 MODEL_FILES = {
-    "qwen4-q2": "qwen4-35b-a3b-q2.litertlm",
-    "qwen4-q3": "qwen4-35b-a3b-q3.litertlm",
-    "qwen4-q4": "qwen4-35b-a3b.litertlm",
+    "qwen4-q2": ("qwen4-35b-a3b-q2.litertlm", 21993537536,
+                 "d3fe1ebdecf0c0c317bb3044d8df3db90b491957f538f251a5eb436513f5153e"),
+    "qwen4-q3": ("qwen4-35b-a3b-q3.litertlm", 26758283264,
+                 "ed6b2aef49b0e546fb302340f5e456ea6b00421c5b3de255b9995f74d41f72bc"),
+    "qwen4-q4": ("qwen4-35b-a3b.litertlm", 29401530368,
+                 "48c14c7ed34af31dad12f683ed4231dbd2018e60471e3298e41312c3772d6c81"),
 }
 DEFAULTS = {
     "platform": "auto",
@@ -501,14 +513,65 @@ def configure_device(args, env):
     return platform
 
 
-def ensure_model(executable, model_id, source):
+def download_model(url, partial, size, model_id):
+    offset = partial.stat().st_size if partial.exists() else 0
+    if offset == size:
+        return
+    if offset > size:
+        raise ValueError(f"下载文件大于预期大小，请检查 {partial}。")
+    if shutil.disk_usage(partial.parent).free < size - offset:
+        raise ValueError(f"磁盘空间不足，还需 {(size - offset) / 2**30:.2f} GiB · {partial}")
+    log("INFO", f"模型 {model_id} · 从 {offset / 2**30:.2f}/{size / 2**30:.2f} GiB 下载 · {partial}")
+
+    headers = {"Accept-Encoding": "identity"}
+    if offset:
+        headers["Range"] = f"bytes={offset}-"
+    try:
+        with urlopen(Request(url, headers=headers), timeout=30) as response:
+            if offset:
+                expected_range = f"bytes {offset}-{size - 1}/{size}"
+                if response.status != 206 or response.getheader("Content-Range") != expected_range:
+                    raise ValueError("下载源未返回预期的续传范围，已有数据已保留。")
+            elif response.status != 200:
+                raise ValueError(f"下载源返回了意外的 HTTP 状态 {response.status}。")
+            length = response.getheader("Content-Length")
+            if ((length is not None and length != str(size - offset))
+                    or response.getheader("Content-Encoding", "identity") != "identity"):
+                raise ValueError("下载响应的长度或编码与模型文件不匹配。")
+
+            received = last_received = offset
+            last_report = monotonic()
+            with partial.open("ab") as output:
+                while chunk := response.read1(1024 * 1024):
+                    if received + len(chunk) > size:
+                        raise ValueError("下载响应超过模型文件的预期大小。")
+                    output.write(chunk)
+                    received += len(chunk)
+                    now = monotonic()
+                    if now - last_report >= 5 or received == size:
+                        speed = (received - last_received) / max(now - last_report, 0.001)
+                        eta = int((size - received) / speed)
+                        log("INFO", f"模型 {model_id} · {received / size:.1%}"
+                                    f" · {received / 2**30:.2f}/{size / 2**30:.2f} GiB"
+                                    f" · {speed / 2**20:.2f} MiB/s · 剩余 {eta // 3600:02d}:"
+                                    f"{eta % 3600 // 60:02d}:{eta % 60:02d}")
+                        last_report, last_received = now, received
+                if received != size:
+                    raise ValueError(f"连接提前结束，已保存 {received} / {size} 字节。")
+                output.flush()
+                os.fsync(output.fileno())
+    except (OSError, HTTPException, ValueError) as error:
+        raise ValueError(f"模型 {model_id} 下载未完成，重启后可继续 · {error}") from error
+
+
+def ensure_model(model_id, source):
     root = Path(os.environ.get("LITERT_LM_DIR") or Path.home() / ".litert-lm")
     models = root / "models"
     model_path = models / model_id / "model.litertlm"
     if model_path.is_file():
         return
-    filename = MODEL_FILES.get(model_id)
-    if source == "disabled" or filename is None:
+    artifact = MODEL_FILES.get(model_id)
+    if source == "disabled" or artifact is None:
         raise ValueError(f"找不到已导入的模型 {model_path}，请先用 litert-lm import 导入。")
 
     models.mkdir(parents=True, exist_ok=True)
@@ -516,18 +579,23 @@ def ensure_model(executable, model_id, source):
         fcntl.flock(lock, fcntl.LOCK_EX)
         if model_path.is_file():
             return
-        if source == "modelscope":
-            url = f"https://modelscope.cn/models/{MODEL_REPO}/resolve/master/{filename}"
-            import_args = [url, model_id]
+        filename, size, checksum = artifact
+        model_path.parent.mkdir(exist_ok=True)
+        partial = model_path.with_name(f".model.{checksum[:12]}.part")
+        log("INFO", f"模型 {model_id} 未导入 · 下载源 {source}")
+        download_model(f"{MODEL_SOURCES[source]}/{filename}", partial, size, model_id)
+        log("INFO", f"模型 {model_id} · 校验 SHA-256")
+        digest = hashlib.sha256()
+        with partial.open("rb") as downloaded:
+            while chunk := downloaded.read(4 * 1024 * 1024):
+                digest.update(chunk)
+        if digest.hexdigest() != checksum:
+            raise ValueError(f"模型 {model_id} 校验失败，请删除损坏的文件后重试 · {partial}")
+        if model_path.is_file():
+            partial.unlink()
         else:
-            import_args = ["--from-huggingface-repo", MODEL_REPO, filename, model_id]
-        log("INFO", f"模型 {model_id} 未导入 · 从 {source} 下载 · {model_path}")
-        try:
-            subprocess.run([executable, "import", *import_args], check=True)
-        except subprocess.CalledProcessError as error:
-            raise ValueError(f"通过 {source} 导入模型 {model_id} 失败，退出码 {error.returncode}。") from error
-        if not model_path.is_file():
-            raise ValueError(f"导入结束，但找不到模型文件 {model_path}。")
+            partial.replace(model_path)
+        log("OK", f"模型 {model_id} 已就绪 · {model_path}")
 
 
 def main():
@@ -537,7 +605,7 @@ def main():
     if not executable:
         log("ERROR", "找不到 litert-lm，请用 --litert-lm 指定 CLI 路径。")
         return 1
-    ensure_model(executable, args.model, args.download_source)
+    ensure_model(args.model, args.download_source)
 
     env = dict(os.environ, PYTHONUNBUFFERED="1", QWEN4_API_KEYS_JSON="")
     platform = configure_device(args, env)
@@ -599,6 +667,9 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except KeyboardInterrupt:
+        log("INFO", "已停止。")
+        sys.exit(130)
     except subprocess.CalledProcessError as error:
         log("ERROR", (error.stderr or str(error)).strip())
         sys.exit(1)

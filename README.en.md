@@ -29,7 +29,11 @@ uv tool install --upgrade litert-lm-nightly --with ai-edge-litert-sdk-nvidia-nig
 uv pip install --python "$(uv tool dir)/litert-lm-nightly/bin/python" -r requirements-api.txt
 ```
 
-On first startup, if the selected built-in model (`qwen4-q2`, `qwen4-q3`, or `qwen4-q4`) is missing, the launcher calls `litert-lm import` to download it from ModelScope. The Q2 download is about 20.5 GiB and the API starts listening after the import. Existing models are reused. Set `model.download_source` to `huggingface` to use Hugging Face or to `disabled` for offline deployment. Import custom model IDs ahead of time with `litert-lm import /path/to/model.litertlm my-model`.
+On first startup, if the selected built-in model (`qwen4-q2`, `qwen4-q3`, or `qwen4-q4`) is missing, the launcher downloads it from ModelScope. The Q2 download is about 20.5 GiB. The foreground terminal and `journalctl --user -u qwen4-api.service -f -o cat` show progress, bytes downloaded, transfer speed, and estimated time remaining about every five seconds.
+
+Restart the launcher after an interruption to resume the download. The partial data stays in a hidden `.part` file in the model directory. After download and SHA-256 verification, the launcher installs the file at the model path and continues API startup. Both sources can resume the same model revision.
+
+Existing models are reused. Set `model.download_source` to `huggingface` to use Hugging Face or to `disabled` for offline deployment. Import custom model IDs ahead of time with `litert-lm import /path/to/model.litertlm my-model`.
 
 For a separate virtual environment, set `server.litert_lm` to the absolute path of its CLI and use its Python for `--python`. Models default to `~/.litert-lm/models` for the service account. To use shared models, set `LITERT_LM_DIR` to the directory containing `models/` and grant the service account read access. Set the same environment variable in the systemd drop-in when running as a user service.
 
