@@ -104,6 +104,18 @@ systemctl --user start qwen4-api.service
 
 修改 `config.yaml` 后重启服务。默认接口监听本机的 9379 端口。
 
+API 开始监听后，启动日志会打印状态表，显示设备平台、文本和视觉后端、预热或按需加载模式、公开模型名和 API 地址。
+
+### 模型别名
+
+```yaml
+model:
+  id: qwen4-q2
+  alias: qwen4
+```
+
+`model.id` 用于下载和加载模型，`model.alias` 是客户端使用的名称。此配置下，`GET /v1/models` 会将该模型列为 `qwen4`，Responses、Chat Completions 和 Embeddings 的结果也会使用该别名，包括 SSE 中的模型字段。旧客户端仍可用 `qwen4-q2` 发请求，已有的 Responses 历史也可继续使用。省略别名或设为空字符串时沿用原有模型名。以下 API 示例使用示例配置中的 `qwen4`。
+
 `server.verbose: false`（默认）会隐藏 LiteRT 和 TensorRT 的底层 INFO 消息，保留启动、HTTP 请求、警告和错误日志。排查底层问题时可改为 `true` 后重启服务。
 
 同一个模型、后端和上下文配置的 `/v1/responses` 请求默认可以同时运行两个 LiteRT 会话。后续请求排队。切换模型、后端或上下文配置，以及调用 Chat Completions 或 Embeddings 时，会等当前会话清理后再执行。每个会话有独立的推理状态，GPU 调度由 LiteRT 决定。长上下文和图片会增加显存占用，如果单卡显存不足，可以把 `responses.max_concurrent` 调为 `1`。
@@ -127,7 +139,7 @@ systemctl --user start qwen4-api.service
 | `high` | 4096 |
 | `xhigh` | 8192 |
 
-示例请求体：`{"model":"qwen4-q2","input":"解释一下什么是 KV cache。","reasoning":{"effort":"low"},"max_output_tokens":1024}`。思考和最终回答共用 `max_output_tokens`，请为回答留出足够的预算。
+示例请求体：`{"model":"qwen4","input":"解释一下什么是 KV cache。","reasoning":{"effort":"low"},"max_output_tokens":1024}`。思考和最终回答共用 `max_output_tokens`，请为回答留出足够的预算。
 
 排查 OCR 耗时，先确认日志里的思考级别。使用 `"reasoning":{"effort":"none"}` 关闭思考，再用同一张图和提示词复测。输出 token 数来自 LiteRT 的解码统计，思考预算是上限。若首块很快到达而 `decode estimated` 和 `LLM.plain_step_time` 较长，优先检查生成 token 数。若主要耗时在首块之前，则对比视觉后端、图像准备和 LiteRT 内部的视觉编码。
 
@@ -151,7 +163,7 @@ Responses 流式请求在刷新 `data: [DONE]` 后停止心跳并立即结束 HT
 
 ```json
 {
-  "model": "qwen4-q2",
+  "model": "qwen4",
   "input": "查询订单 A1001 的状态。",
   "tools": [{
     "type": "function",
@@ -172,7 +184,7 @@ Responses 流式请求在刷新 `data: [DONE]` 后停止心跳并立即结束 HT
 
 ```json
 {
-  "model": "qwen4-q2",
+  "model": "qwen4",
   "previous_response_id": "resp_实际响应ID",
   "input": [{
     "type": "function_call_output",
@@ -252,7 +264,7 @@ curl -fsS http://127.0.0.1:9379/v1/models -H "Authorization: Bearer $API_KEY"
 curl -fsS http://127.0.0.1:9379/v1/responses \
   -H "Authorization: Bearer $API_KEY" \
   -H 'Content-Type: application/json' \
-  -d '{"model":"qwen4-q2","input":"请用一句话介绍你自己。","max_output_tokens":128}'
+  -d '{"model":"qwen4","input":"请用一句话介绍你自己。","max_output_tokens":128}'
 ```
 
 ## 从 Codex 或 Pi Agent 使用
@@ -272,7 +284,7 @@ export QWEN4_API_KEY
 安装 Codex CLI，可用 `npm install -g @openai/codex`。将以下内容写入 `~/.codex/qwen4.config.toml`，用单独的 profile 保留其他会话的默认模型。已用 Codex CLI `0.180.0` 的默认工具配置验证连接和命名空间工具结果回传。 [Codex 高级配置](https://developers.openai.com/codex/config-advanced) · [CLI 参数](https://developers.openai.com/codex/cli/reference)
 
 ```toml
-model = "qwen4-q2"
+model = "qwen4"
 model_provider = "litert"
 model_context_window = 131072
 model_reasoning_effort = "low"
@@ -306,7 +318,7 @@ codex exec --profile qwen4 --sandbox read-only '只回复 OK。'
       "api": "openai-responses",
       "apiKey": "$QWEN4_API_KEY",
       "models": [{
-        "id": "qwen4-q2",
+        "id": "qwen4",
         "name": "Qwen4 Q2 (LiteRT-LM)",
         "reasoning": true,
         "input": ["text", "image"],
@@ -319,8 +331,8 @@ codex exec --profile qwen4 --sandbox read-only '只回复 OK。'
 ```
 
 ```bash
-pi --model litert/qwen4-q2 --thinking low
-pi -p --no-session --model litert/qwen4-q2 --thinking low '只回复 OK。'
+pi --model litert/qwen4 --thinking low
+pi -p --no-session --model litert/qwen4 --thinking low '只回复 OK。'
 ```
 
 若服务改过 `model.max_tokens`，请同步调整 Codex 的 `model_context_window` 或 Pi 的 `contextWindow`。首次验证可以先运行上面的单条提示词，再在交互模式中试一个本地文件读取任务。
@@ -340,7 +352,7 @@ systemctl --user restart qwen4-api.service
 
 ```json
 {
-  "model": "qwen4-q2",
+  "model": "qwen4",
   "input": [{
     "role": "user",
     "content": [

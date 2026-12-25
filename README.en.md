@@ -97,12 +97,15 @@ On a shared-memory device such as GFX1103, the reported 26.21 GiB is a Vulkan he
 | `model.download_source` | `modelscope`. Also accepts `huggingface` or `disabled`. |
 | `device.gpu` | Optional `nvidia-smi` index or physical GPU UUID. |
 | `model.id`, `model.max_tokens` | `qwen4-q2`, `131072` context tokens. |
+| `model.alias` | Public model name. The sample config uses `qwen4`. |
 | `model.preload` | `true`. Loads the engine and runs a one-token text warm-up before listening. |
 | `model.vision_backend` | `auto`. See [Vision backends](#vision-backends). |
 | `responses.max_concurrent` | `2` active Responses conversations for the same model, backend, and context configuration. |
 | `responses.disconnect_grace_seconds` | `3` seconds after a disconnect is detected. Set to `0` for immediate cancellation. |
 
 Restart the service after editing `config.yaml`.
+
+Once the API is listening, the startup log shows a table with the hardware platform, text and vision backends, warm-up or on-demand loading mode, public model name, and API URLs.
 
 ```bash
 systemctl --user status qwen4-api.service --no-pager
@@ -115,6 +118,16 @@ Requests above the configured concurrency limit wait. Requests that switch the m
 A streaming Responses request sends `response.created` after request validation. During queueing, model loading, inference, or search, the server sends an SSE `ping` after five seconds without output. Proxies that honor `X-Accel-Buffering: no` disable buffering for the stream. The HTTP response closes immediately after `[DONE]`. Native cleanup can finish afterward, and a queued stream can keep receiving pings while waiting for its slot.
 
 An active request is cancelled if it is still running after the disconnect grace period. A disconnected queued request leaves the queue. A new HTTP request starts a new inference. Use `previous_response_id` to continue a saved conversation.
+
+### Model aliases
+
+```yaml
+model:
+  id: qwen4-q2
+  alias: qwen4
+```
+
+`model.id` selects the downloaded model. `model.alias` sets the client-facing name in `GET /v1/models` and in Responses, Chat Completions, and Embeddings output, including SSE model fields. Existing clients can still send `qwen4-q2`, and existing Responses history remains usable. Omit the alias or set it to an empty string to retain the original model name. The API examples below use the sample alias `qwen4`.
 
 ### Response history
 
@@ -158,7 +171,7 @@ Responses accepts `reasoning.effort` and the top-level alias `reasoning_effort`.
 
 ```json
 {
-  "model": "qwen4-q2",
+  "model": "qwen4",
   "input": "Explain the KV cache in one sentence.",
   "reasoning": {"effort": "none"},
   "max_output_tokens": 256
@@ -185,7 +198,7 @@ Define function tools with the flat Responses format. Each function's parameters
 
 ```json
 {
-  "model": "qwen4-q2",
+  "model": "qwen4",
   "input": "Find the status of order A1001.",
   "tools": [{
     "type": "function",
@@ -206,7 +219,7 @@ Read the `function_call` item in `output` and execute it in the client. Return t
 
 ```json
 {
-  "model": "qwen4-q2",
+  "model": "qwen4",
   "previous_response_id": "resp_example",
   "input": [{
     "type": "function_call_output",
@@ -246,7 +259,7 @@ Use the API base URL from the startup log. For remote clients, use a reachable s
 Install the CLI with `npm install -g @openai/codex`. Save the following as `~/.codex/qwen4.config.toml`. The default tool profile and namespaced tool round-trip were verified with Codex CLI 0.180.0. [Codex configuration](https://developers.openai.com/codex/config-advanced) · [CLI reference](https://developers.openai.com/codex/cli/reference)
 
 ```toml
-model = "qwen4-q2"
+model = "qwen4"
 model_provider = "litert"
 model_context_window = 131072
 model_reasoning_effort = "low"
@@ -280,7 +293,7 @@ Install Pi with `npm install -g @earendil-works/pi-coding-agent`. Merge the foll
       "api": "openai-responses",
       "apiKey": "$QWEN4_API_KEY",
       "models": [{
-        "id": "qwen4-q2",
+        "id": "qwen4",
         "name": "Qwen4 Q2 (LiteRT-LM)",
         "reasoning": true,
         "input": ["text", "image"],
@@ -293,8 +306,8 @@ Install Pi with `npm install -g @earendil-works/pi-coding-agent`. Merge the foll
 ```
 
 ```bash
-pi --model litert/qwen4-q2 --thinking low
-pi -p --no-session --model litert/qwen4-q2 --thinking low 'Reply only with OK.'
+pi --model litert/qwen4 --thinking low
+pi -p --no-session --model litert/qwen4 --thinking low 'Reply only with OK.'
 ```
 
 Match `model_context_window` in Codex or `contextWindow` in Pi to `model.max_tokens` if you change the server context.
@@ -312,7 +325,7 @@ Responses accepts URL and Base64 data URL images through `input_image`. Chat Com
 
 ```json
 {
-  "model": "qwen4-q2",
+  "model": "qwen4",
   "reasoning": {"effort": "none"},
   "input": [{
     "role": "user",

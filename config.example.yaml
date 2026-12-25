@@ -26,6 +26,8 @@ device:
 
 model:
   id: qwen4-q2
+  # API 模型列表和响应使用的公开名称。留空则沿用 id。
+  alias: qwen4
   # 缺少内置 Q2/Q3/Q4 模型时自动导入。可设为 huggingface 或 disabled。
   download_source: modelscope
   # 文本后端。auto 在 NVIDIA 上使用 npu，AMD 使用 gpu，CPU 使用 cpu。

@@ -24,7 +24,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import litert_lm
-from litert_lm_cli import config
+from litert_lm_cli import config, model as cli_model
 from litert_lm_cli.commands.serve import openai_chat_completions, openai_common, openai_handler, util
 from qwen4_web_search import SEARCH_TYPES, SearchError, WebSearch, WebSearchSettings, allowed_domains
 
@@ -1292,6 +1292,9 @@ class ResponsesHandler(openai_handler.OpenAIHandler):
     api_keys = ()
     timeout = 30
     heartbeat_seconds = 5
+    model_id = ""
+    model_alias = ""
+    native_model_options = None
     responses_stream = None
     responses_output = None
     web_search = WebSearch(WebSearchSettings())
@@ -1367,8 +1370,43 @@ class ResponsesHandler(openai_handler.OpenAIHandler):
                 self.connection.shutdown(socket.SHUT_WR)
 
     def do_GET(self):
-        if self.authorize():
+        if not self.authorize():
+            return
+        if not self.model_alias or self.path.partition("?")[0] != "/v1/models":
             super().do_GET()
+            return
+        models = []
+        for model in cli_model.Model.get_all_models():
+            if model.model_id == self.model_alias and self.model_alias != self.model_id:
+                continue
+            created = 0
+            with suppress(OSError):
+                created = int(os.path.getmtime(model.model_path))
+            models.append({
+                "id": self.model_alias if model.model_id == self.model_id else model.model_id,
+                "object": "model",
+                "created": created,
+                "owned_by": "litert-lm",
+            })
+        payload = openai_common.dump_json({"object": "list", "data": models}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def resolve_model_id(self, model_id):
+        return self.model_id if self.model_alias and model_id == self.model_alias else model_id
+
+    def get_engine(self, model_id, translated_messages=None, prompt=None, backend=None, max_num_tokens=None):
+        backend, max_num_tokens = self.native_model_options or (backend, max_num_tokens)
+        return super().get_engine(self.resolve_model_id(model_id), translated_messages=translated_messages,
+                                  prompt=prompt, backend=backend, max_num_tokens=max_num_tokens)
+
+    def get_embedding_engine(self, model_id, backend=None, max_num_tokens=None):
+        backend, max_num_tokens = self.native_model_options or (backend, max_num_tokens)
+        return super().get_embedding_engine(self.resolve_model_id(model_id), backend=backend,
+                                            max_num_tokens=max_num_tokens)
 
     def do_POST(self):
         if not self.authorize():
@@ -1381,8 +1419,28 @@ class ResponsesHandler(openai_handler.OpenAIHandler):
                 super().do_POST()
 
     def parse_request_body(self):
+        self.native_model_options = None
         body = super().parse_request_body()
-        if not isinstance(body, dict) or self.path.partition("?")[0] != "/v1/chat/completions":
+        if body is None:
+            return None
+        path = self.path.partition("?")[0]
+        if not isinstance(body, dict):
+            if path in {"/v1/chat/completions", "/v1/embeddings"}:
+                self.send_error(400, "request body must be an object")
+                return None
+            return body
+        model = body.get("model")
+        if self.model_alias and isinstance(model, str) and path in {"/v1/chat/completions", "/v1/embeddings"}:
+            model_id = model.partition(",")[0]
+            if model_id.strip() in {self.model_id, self.model_alias}:
+                try:
+                    _, backend, context = openai_common.parse_model_parameter(model)
+                except ValueError as error:
+                    self.send_error(400, str(error), param="model")
+                    return None
+                self.native_model_options = (backend, context)
+                body["model"] = self.model_alias
+        if path != "/v1/chat/completions":
             return body
         try:
             effort = reasoning_effort(body)
@@ -1423,6 +1481,9 @@ class ResponsesHandler(openai_handler.OpenAIHandler):
             if not isinstance(model, str) or not model:
                 raise ValueError("model must be a non-empty string")
             model_id, backend, context = openai_common.parse_model_parameter(model)
+            model_id = self.resolve_model_id(model_id)
+            if self.model_alias and model_id == self.model_id:
+                model = self.model_alias
             if context is not None and context > self.max_context:
                 raise ValueError("Requested context exceeds model.max_tokens")
             messages = input_messages(body.get("input"))
@@ -1670,6 +1731,8 @@ def main():
         litert_lm.set_min_log_severity(litert_lm.LogSeverity.VERBOSE)
     preload_model = options[options.index("--preload-model") + 1] if "--preload-model" in options else None
     ResponsesHandler.api_keys = load_api_keys()
+    ResponsesHandler.model_id = os.environ.get("QWEN4_MODEL_ID", "")
+    ResponsesHandler.model_alias = os.environ.get("QWEN4_MODEL_ALIAS", "")
     search_path = os.environ.get("QWEN4_WEB_SEARCH_CONFIG")
     search_config = json.loads(Path(search_path).read_text(encoding="utf-8")) if search_path else {}
     ResponsesHandler.web_search = WebSearch(WebSearchSettings.from_config(search_config))

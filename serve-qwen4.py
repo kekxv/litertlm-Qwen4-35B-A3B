@@ -21,6 +21,7 @@ import sys
 import tempfile
 from textwrap import indent
 from time import monotonic
+from unicodedata import east_asian_width
 from urllib.request import Request, urlopen
 
 from qwen4_web_search import WebSearchSettings
@@ -55,6 +56,7 @@ DEFAULTS = {
     "host": "127.0.0.1",
     "port": 9379,
     "model": "qwen4-q2",
+    "alias": "",
     "download_source": "modelscope",
     "max_tokens": 131072,
     "preload": True,
@@ -72,7 +74,7 @@ DEFAULTS = {
 CONFIG_GROUPS = {
     "server": {"host", "port", "litert_lm", "verbose"},
     "device": {"platform", "gpu"},
-    "model": {"id", "download_source", "max_tokens", "preload", "backend", "vision_backend"},
+    "model": {"id", "alias", "download_source", "max_tokens", "preload", "backend", "vision_backend"},
     "responses": {"db_path", "max_entries", "max_mib", "max_entry_mib",
                   "max_concurrent", "disconnect_grace_seconds"},
 }
@@ -378,6 +380,8 @@ def parse_args():
     args.db_path = (config_dir / Path(args.db_path).expanduser()).resolve()
     if not re.fullmatch(r"[A-Za-z0-9._-]+", args.model) or args.model in {".", ".."}:
         parser.error("--model must be a single imported model ID")
+    if args.alias and (not re.fullmatch(r"[A-Za-z0-9._-]+", args.alias) or args.alias in {".", ".."}):
+        parser.error("model.alias must be a single public model ID")
     return args
 
 
@@ -414,18 +418,37 @@ def machine_ipv4_addresses():
     return list(addresses)
 
 
-def log_api_addresses(host, port):
-    addresses = machine_ipv4_addresses()
-    if addresses:
-        log("INFO", f"本机 IPv4 · {', '.join(addresses)}")
-    reachable_hosts = [host] if host != "0.0.0.0" else ["127.0.0.1", *addresses]
-    for address in reachable_hosts:
-        api_base = f"http://{address}:{port}/v1"
-        log("INFO", f"API Base URL · {api_base}")
-    log("INFO", "接口 · GET /v1/models · POST /v1/responses · POST /v1/chat/completions")
+def log_startup_summary(args, platform, backend, vision_backend):
+    hosts = [args.host] if args.host != "0.0.0.0" else ["127.0.0.1", *machine_ipv4_addresses()]
+    addresses = [f"[{host}]" if ":" in host else host for host in hosts]
+    rows = [
+        ("平台", f"{platform}（{'自动检测' if args.platform == 'auto' else '手动配置'}）"),
+        ("公开模型", args.alias or args.model),
+        ("文本后端", backend),
+        ("视觉后端", "auto（模型默认）" if vision_backend == "auto" else vision_backend),
+        ("加载模式", "启动时预热" if args.preload else "首次请求时加载"),
+        ("上下文上限", f"{args.max_tokens:,} tokens"),
+        ("Responses 并发", str(args.max_concurrent)),
+        ("鉴权", "Bearer" if args.api_keys else "关闭"),
+        ("网页搜索", args.web_search.provider if args.web_search.enabled else "关闭"),
+        ("SQLite 历史", str(args.db_path)),
+        *(("API Base URL", f"http://{address}:{args.port}/v1") for address in addresses),
+    ]
+
+    def width(value):
+        return sum(2 if east_asian_width(char) in {"W", "F"} else 1 for char in value)
+
+    label_width = max(width(label) for label, _ in rows)
+    value_width = max(width(value) for _, value in rows)
+    border = f"+-{'-' * label_width}-+-{'-' * value_width}-+"
+    table = [border]
+    for label, value in rows:
+        table.append(f"| {label}{' ' * (label_width - width(label))} |"
+                     f" {value}{' ' * (value_width - width(value))} |")
+    print("\n".join([*table, border]), flush=True)
 
 
-def run_server_child(command, env, verbose):
+def run_server_child(command, env, verbose, on_ready):
     ready = stopping = vision_error = delegate_error = False
     with subprocess.Popen(
         command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -445,6 +468,8 @@ def run_server_child(command, env, verbose):
                     continue
                 message = ANSI_ESCAPE.sub("", line).strip()
                 ready = message.startswith(SERVER_READY)
+                if ready and not stopping:
+                    on_ready()
                 vision_error |= "vision_litert_compiled_model_executor.cc" in message and "ERROR:" in message
                 delegate_error |= any(marker in message for marker in (
                     "Failed to modify graph with delegate",
@@ -612,24 +637,21 @@ def main():
     backend = args.backend
     if backend == "auto":
         backend = {"nvidia": "npu", "amd": "gpu", "cpu": "cpu"}[platform]
-    log("INFO", f"模型 {args.model} · 后端 {backend} · 上下文 {args.max_tokens:,}")
-    log("INFO", f"视觉后端 · {args.vision_backend}")
-    log("INFO", f"SQLite 历史 {args.db_path} · {args.max_entries:,} 条 / {args.max_mib} MiB"
-                f" · 单条 {args.max_entry_mib} MiB")
-    log("INFO", f"Responses 并发 {args.max_concurrent} · 断线保留 {args.disconnect_grace_seconds} 秒")
-    log_api_addresses(args.host, args.port)
-    log("INFO", f"网页搜索 · {args.web_search.provider if args.web_search.enabled else '已禁用'}")
-    if args.api_keys:
-        log("INFO", "API 鉴权 · Authorization: Bearer")
-    elif args.host not in {"127.0.0.1", "localhost", "::1"}:
+    if not args.api_keys and args.host not in {"127.0.0.1", "localhost", "::1"}:
         log("WARN", "接口没有 API Key 校验，请仅开放给可信网络。")
 
+    env["QWEN4_MODEL_ID"] = args.model
+    env["QWEN4_MODEL_ALIAS"] = args.alias
     env["QWEN4_MAX_CONCURRENT"] = str(args.max_concurrent)
     env["QWEN4_DISCONNECT_GRACE_SECONDS"] = str(args.disconnect_grace_seconds)
     native_defaults = {"backend": backend, "max_num_tokens": args.max_tokens,
                        "thinking": True, "thinking_budget": 1024}
     if args.vision_backend != "auto":
         native_defaults["vision_backend"] = args.vision_backend
+
+    def on_ready():
+        log_startup_summary(args, platform, backend, native_defaults.get("vision_backend", "auto"))
+
     with tempfile.TemporaryDirectory(prefix="qwen4-serve-") as directory:
         config_path = Path(directory) / "config.json"
         config_path.write_text(json.dumps({"default": native_defaults}), encoding="utf-8")
@@ -651,12 +673,12 @@ def main():
             command.append("--verbose")
         if args.preload:
             command.extend(["--preload-model", args.model])
-        status, vision_delegate_failed = run_server_child(command, env, args.verbose)
+        status, vision_delegate_failed = run_server_child(command, env, args.verbose, on_ready)
         if args.vision_backend == "gpu" and vision_delegate_failed:
             log("WARN", "GPU 视觉委派初始化失败，使用 CPU 视觉后端重启一次。")
             native_defaults["vision_backend"] = "cpu"
             config_path.write_text(json.dumps({"default": native_defaults}), encoding="utf-8")
-            status, _ = run_server_child(command, env, args.verbose)
+            status, _ = run_server_child(command, env, args.verbose, on_ready)
     if status:
         log("ERROR", f"LiteRT-LM 已退出，退出码 {status}")
     else:
